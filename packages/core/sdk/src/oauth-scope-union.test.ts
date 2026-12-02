@@ -18,10 +18,8 @@ import { scopesFromAuthorizeUrl, serveOAuthTestServer } from "./testing/oauth-te
 
 // Integration-driven scopes: at connect, `oauth.start` requests the integration's
 // scopes — its DECLARED oauth scopes when it has any, otherwise the scopes
-// DISCOVERED from the server's RFC 9728 / RFC 8414 metadata (MCP-style). Either
-// way the OAuth app carries no scope set of its own, so there is no union and no
-// over-request — the integration is the sole source of what to request. (Replaces
-// the earlier declared∪client union model.)
+// DISCOVERED from the MCP resource, with an AS-advertised refresh-token opt-in.
+// The OAuth app carries no scope set of its own.
 
 const INTEG = IntegrationSlug.make("acme");
 const TEMPLATE = AuthTemplateSlug.make("oauth");
@@ -103,6 +101,7 @@ const serveMetadataServer = (config: {
     | {
         readonly authorizationServers?: readonly string[];
         readonly scopesSupported?: readonly string[];
+        readonly challenge?: string;
       }
     | "error"
     | null;
@@ -114,6 +113,12 @@ const serveMetadataServer = (config: {
     const baseUrlRef = { value: "" };
     const respond = (path: string): HttpServerResponse.HttpServerResponse => {
       const base = baseUrlRef.value;
+      if (path === "/mcp" && config.prm && config.prm !== "error" && config.prm.challenge) {
+        return HttpServerResponse.empty({
+          status: 401,
+          headers: { "www-authenticate": config.prm.challenge },
+        });
+      }
       if (path.startsWith("/.well-known/oauth-protected-resource")) {
         if (config.prm === "error")
           return HttpServerResponse.jsonUnsafe({ error: "boom" }, { status: 500 });
@@ -375,12 +380,8 @@ describe("oauth.start integration-driven scopes", () => {
     () =>
       Effect.scoped(
         Effect.gen(function* () {
-          // The resource publishes its own RFC 9728 `scopes_supported` AND names
-          // an AS advertising a DIFFERENT set. The resource's list is
-          // authoritative (RFC 9728 §7.2): start requests exactly it and never
-          // consults the AS. This is the primary positive discovery path.
           const server = yield* serveMetadataServer({
-            prm: { scopesSupported: ["channels:history", "users:read"] },
+            prm: { scopesSupported: ["channels:history", "offline_access", "users:read"] },
             authServerScopes: ["should:not:appear"],
           });
           const executor = yield* setupMcpScopeClient(server);
@@ -405,20 +406,20 @@ describe("oauth.start integration-driven scopes", () => {
   );
 
   it.effect(
-    "(e) for MCP, discovers scopes from a cross-origin authorization server named in resource metadata",
+    "(e) for MCP, adds only offline_access from the named cross-origin authorization server",
     () =>
       Effect.scoped(
         Effect.gen(function* () {
-          // The resource's PRM is silent on scopes but names an AS on a DIFFERENT
-          // origin (RFC 9728). Discovery must follow `authorization_servers`, not
-          // just the resource URL/origin.
           const authServer = yield* serveMetadataServer({
-            authServerScopes: ["read:cross", "write:cross"],
+            authServerScopes: ["openid", "offline_access", "mcp:admin"],
           });
           const resourceServer = yield* serveMetadataServer({
-            prm: { authorizationServers: [authServer.baseUrl] },
+            prm: { authorizationServers: [authServer.baseUrl], scopesSupported: ["mcp:read"] },
           });
-          const executor = yield* setupMcpScopeClient(resourceServer);
+          const executor = yield* setupMcpScopeClient({
+            ...authServer,
+            mcpResourceUrl: resourceServer.mcpResourceUrl,
+          });
 
           const started = yield* executor.oauth.start({
             owner: "org",
@@ -432,11 +433,44 @@ describe("oauth.start integration-driven scopes", () => {
           if (started.status !== "redirect") return;
 
           expect(scopesFromAuthorizeUrl(started.authorizationUrl)).toEqual([
-            "read:cross",
-            "write:cross",
+            "mcp:read",
+            "offline_access",
           ]);
         }),
       ),
+  );
+
+  it.effect("prefers the Bearer challenge scope to resource metadata", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const server = yield* serveMetadataServer({
+          prm: {
+            challenge:
+              'Basic realm="legacy", Bearer error="invalid_token", scope="mcp:read mcp:write"',
+            scopesSupported: ["mcp:other"],
+          },
+          authServerScopes: ["openid", "offline_access"],
+        });
+        const executor = yield* setupMcpScopeClient(server);
+
+        const started = yield* executor.oauth.start({
+          owner: "org",
+          client: CLIENT,
+          clientOwner: "org",
+          name: ConnectionName.make("main"),
+          integration: INTEG,
+          template: TEMPLATE,
+        });
+        expect(started.status).toBe("redirect");
+        if (started.status !== "redirect") return;
+
+        expect(scopesFromAuthorizeUrl(started.authorizationUrl)).toEqual([
+          "mcp:read",
+          "mcp:write",
+          "offline_access",
+        ]);
+      }),
+    ),
   );
 
   it.effect(
@@ -567,16 +601,18 @@ describe("oauth.start integration-driven scopes", () => {
         Effect.gen(function* () {
           // The resource's PRM is silent on scopes and names four authorization
           // servers. The first three contribute nothing; only the fourth would
-          // advertise scopes. The 3-server cap stops before it, so discovery
-          // yields no scopes — without the cap "capped:out" would appear.
+          // advertise offline access. The 3-server cap stops before it.
           const as1 = yield* serveMetadataServer({});
           const as2 = yield* serveMetadataServer({});
           const as3 = yield* serveMetadataServer({});
-          const as4 = yield* serveMetadataServer({ authServerScopes: ["capped:out"] });
+          const as4 = yield* serveMetadataServer({ authServerScopes: ["offline_access"] });
           const resourceServer = yield* serveMetadataServer({
             prm: { authorizationServers: [as1.baseUrl, as2.baseUrl, as3.baseUrl, as4.baseUrl] },
           });
-          const executor = yield* setupMcpScopeClient(resourceServer);
+          const executor = yield* setupMcpScopeClient({
+            ...as4,
+            mcpResourceUrl: resourceServer.mcpResourceUrl,
+          });
 
           const started = yield* executor.oauth.start({
             owner: "org",

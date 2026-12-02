@@ -21,6 +21,7 @@
 import { Data, Duration, Effect, Layer, Option, Predicate, Result, Schema } from "effect";
 import { FetchHttpClient, HttpClient, HttpClientRequest } from "effect/unstable/http";
 
+import { bearerChallengeScopes } from "./insufficient-scope";
 import {
   OAUTH2_DEFAULT_TIMEOUT_MS,
   assertSupportedOAuthEndpointUrl,
@@ -181,6 +182,32 @@ const provideHttpClient = <A, E>(
 ): Effect.Effect<A, E> =>
   effect.pipe(Effect.provide(options.httpClientLayer ?? FetchHttpClient.layer));
 
+const executeRequest = (
+  request: HttpClientRequest.HttpClientRequest,
+  options: DiscoveryRequestOptions,
+  errorMessage: string,
+) =>
+  HttpClient.execute(request).pipe(
+    Effect.timeoutOrElse({
+      duration: Duration.millis(options.timeoutMs ?? OAUTH2_DEFAULT_TIMEOUT_MS),
+      orElse: () =>
+        Effect.fail(
+          new OAuthDiscoveryError({
+            message: errorMessage,
+            cause: "timeout",
+          }),
+        ),
+    }),
+    Effect.mapError((cause) =>
+      Predicate.isTagged(cause, "OAuthDiscoveryError")
+        ? cause
+        : new OAuthDiscoveryError({
+            message: errorMessage,
+            cause,
+          }),
+    ),
+  );
+
 const executeText = (
   request: HttpClientRequest.HttpClientRequest,
   options: DiscoveryRequestOptions,
@@ -188,27 +215,7 @@ const executeText = (
 ): Effect.Effect<{ readonly status: number; readonly body: string }, OAuthDiscoveryError> =>
   provideHttpClient(
     Effect.gen(function* () {
-      const client = yield* HttpClient.HttpClient;
-      const response = yield* client.execute(request).pipe(
-        Effect.timeoutOrElse({
-          duration: Duration.millis(options.timeoutMs ?? OAUTH2_DEFAULT_TIMEOUT_MS),
-          orElse: () =>
-            Effect.fail(
-              new OAuthDiscoveryError({
-                message: errorMessage,
-                cause: "timeout",
-              }),
-            ),
-        }),
-        Effect.mapError((cause) =>
-          Predicate.isTagged(cause, "OAuthDiscoveryError")
-            ? cause
-            : new OAuthDiscoveryError({
-                message: errorMessage,
-                cause,
-              }),
-        ),
-      );
+      const response = yield* executeRequest(request, options, errorMessage);
       const body = yield* response.text.pipe(
         Effect.catch(() => Effect.succeed("")),
         Effect.mapError(
@@ -221,6 +228,43 @@ const executeText = (
         ),
       );
       return { status: response.status, body };
+    }),
+    options,
+  );
+
+export const discoverMcpChallengeScopes = (
+  resourceUrl: string,
+  options: DiscoveryRequestOptions,
+): Effect.Effect<readonly string[] | undefined, OAuthDiscoveryError> =>
+  provideHttpClient(
+    Effect.gen(function* () {
+      const endpoint = yield* validateEndpointUrl(
+        resourceUrl,
+        "resource",
+        options.endpointUrlPolicy,
+      );
+      const protocolVersion = options.mcpProtocolVersion ?? "2025-06-18";
+      const request = HttpClientRequest.post(endpoint).pipe(
+        HttpClientRequest.setHeader("accept", "application/json, text/event-stream"),
+        HttpClientRequest.setHeader(MCP_PROTOCOL_VERSION_HEADER, protocolVersion),
+        HttpClientRequest.bodyJsonUnsafe({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "initialize",
+          params: {
+            protocolVersion,
+            capabilities: {},
+            clientInfo: { name: "Executor", version: "1.0.0" },
+          },
+        }),
+      );
+      const response = yield* executeRequest(
+        request,
+        options,
+        "Failed to read MCP authentication challenge",
+      );
+      const challenge = response.headers["www-authenticate"];
+      return response.status === 401 && challenge ? bearerChallengeScopes(challenge) : undefined;
     }),
     options,
   );

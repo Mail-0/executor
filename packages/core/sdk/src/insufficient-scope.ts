@@ -202,6 +202,13 @@ const parseChallenges = (header: string): readonly Challenge[] | null => {
   return challenges;
 };
 
+export const bearerChallengeScopes = (header: string): readonly string[] | undefined =>
+  parseChallenges(header)
+    ?.find((challenge) => challenge.scheme === "bearer" && challenge.params.has("scope"))
+    ?.params.get("scope")
+    ?.split(/\s+/)
+    .filter(Boolean);
+
 const detectFromChallenge = (header: string): InsufficientScopeDetection | null => {
   const challenges = parseChallenges(header);
   if (challenges === null) return null;
