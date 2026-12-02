@@ -51,6 +51,7 @@ import type { OwnerBinding } from "./plugin";
 import type { CredentialProvider } from "./provider";
 import {
   discoverAuthorizationServerMetadata,
+  discoverMcpChallengeScopes,
   discoverProtectedResourceMetadata,
   OAuthDiscoveryError,
   registerDynamicClient as registerDynamicClientDcr,
@@ -526,16 +527,13 @@ export const makeOAuthService = (deps: OAuthServiceDeps): OAuthService => {
   const capScopes = (scopes: readonly string[]): readonly string[] =>
     dedupeScopes(scopes).slice(0, MAX_DISCOVERED_SCOPES);
 
-  // Discover the scopes to request when the integration declares none — only
-  // reached for integrations that opt in (MCP-style). The resource's own RFC
-  // 9728 `scopes_supported` is authoritative when present, even when empty (§2
-  // defines the field; §7.2 cautions against requesting more than it lists).
-  // Only when the resource is SILENT do we read the scopes advertised by the
-  // authorization servers it NAMES (RFC 8414) — we never probe arbitrary URLs.
+  // For MCP authorization code, the resource's challenge takes precedence over
+  // its metadata. The AS can contribute only the refresh-token opt-in.
   const discoverScopesForResource = (
-    resource: string | null,
+    client: LoadedOAuthClient,
   ): Effect.Effect<readonly string[], OAuthDiscoveryError> =>
     Effect.gen(function* () {
+      const { resource } = client;
       if (resource == null) {
         return yield* new OAuthDiscoveryError({
           message: "Cannot discover OAuth scopes: the client has no resource configured",
@@ -545,11 +543,39 @@ export const makeOAuthService = (deps: OAuthServiceDeps): OAuthService => {
       // configured client (discovery self-provides from `options.httpClientLayer`).
       const discoveryOptions = { endpointUrlPolicy: deps.endpointUrlPolicy, httpClientLayer };
 
-      const protectedResource = yield* discoverProtectedResourceMetadata(
-        resource,
-        discoveryOptions,
+      const authorizationCode = client.grant === "authorization_code";
+      const [protectedResource, challengeScopes] = yield* Effect.all(
+        [
+          discoverProtectedResourceMetadata(resource, discoveryOptions),
+          authorizationCode
+            ? discoverMcpChallengeScopes(resource, discoveryOptions).pipe(
+                Effect.catchTag("OAuthDiscoveryError", () => Effect.succeed(undefined)),
+              )
+            : Effect.succeed(undefined),
+        ],
+        { concurrency: 2 },
       );
       const resourceScopes = protectedResource?.metadata.scopes_supported;
+      const namedIssuers = protectedResource?.metadata.authorization_servers ?? [];
+      if (authorizationCode) {
+        const scopes = capScopes(
+          (challengeScopes ?? resourceScopes ?? []).filter((scope) => scope !== "offline_access"),
+        );
+        const issuers =
+          namedIssuers.length > 0 ? namedIssuers : [new URL(client.authorizationUrl).origin];
+        for (const issuer of issuers.slice(0, MAX_DISCOVERY_AUTH_SERVERS)) {
+          const authServer = yield* discoverAuthorizationServerMetadata(
+            issuer,
+            discoveryOptions,
+          ).pipe(Effect.catchTag("OAuthDiscoveryError", () => Effect.succeed(null)));
+          if (!authServer || !oauthMetadataMatchesClient(client, authServer.metadata)) continue;
+          return authServer.metadata.scopes_supported?.includes("offline_access")
+            ? [...scopes, "offline_access"]
+            : scopes;
+        }
+        return scopes;
+      }
+
       if (resourceScopes !== undefined) return capScopes(resourceScopes);
 
       // The resource is silent on scopes — read them from the authorization
@@ -560,10 +586,7 @@ export const makeOAuthService = (deps: OAuthServiceDeps): OAuthService => {
       // none advertise scopes we request none and let the AS apply its defaults
       // (RFC 8414 metadata is optional, so its absence is not a failure). The
       // list is server-controlled, so cap how many of its hosts we probe.
-      for (const issuer of (protectedResource?.metadata.authorization_servers ?? []).slice(
-        0,
-        MAX_DISCOVERY_AUTH_SERVERS,
-      )) {
+      for (const issuer of namedIssuers.slice(0, MAX_DISCOVERY_AUTH_SERVERS)) {
         const authServer = yield* discoverAuthorizationServerMetadata(
           issuer,
           discoveryOptions,
@@ -1114,7 +1137,7 @@ export const makeOAuthService = (deps: OAuthServiceDeps): OAuthService => {
         );
       const requestedScopes =
         scopePolicy.kind === "discover"
-          ? yield* discoverScopesForResource(client.resource).pipe(
+          ? yield* discoverScopesForResource(client).pipe(
               Effect.mapError(
                 (cause) =>
                   new OAuthStartError({
