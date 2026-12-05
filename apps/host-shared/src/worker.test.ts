@@ -1,0 +1,187 @@
+import { existsSync, mkdirSync, mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import { afterAll, beforeAll, describe, expect, it } from "@effect/vitest";
+
+import { makeSigner, startCredentialStore } from "./test-support";
+import { makeSharedWorker, type SharedWorker } from "./worker";
+
+const TINY_SPEC = JSON.stringify({
+  openapi: "3.0.0",
+  info: { title: "Tiny", version: "1.0.0" },
+  servers: [{ url: "https://api.example.com" }],
+  paths: {
+    "/get": { get: { operationId: "httpGet", responses: { "200": { description: "ok" } } } },
+  },
+});
+
+const { publicKey, mint } = makeSigner();
+let store: Awaited<ReturnType<typeof startCredentialStore>>;
+let worker: SharedWorker;
+let cellsDir: string;
+
+beforeAll(async () => {
+  store = await startCredentialStore();
+  cellsDir = mkdtempSync(join(tmpdir(), "shared-worker-"));
+  worker = makeSharedWorker({
+    cellsDir,
+    publicKey,
+    credentialsUrl: store.url,
+    webBaseUrl: "http://localhost",
+    createCells: true,
+  });
+});
+
+afterAll(async () => {
+  await worker.dispose();
+  await store.close();
+});
+
+const call = (token: string, path: string, body?: unknown) =>
+  worker.handler(
+    new Request(`http://localhost${path}`, {
+      method: body === undefined ? "GET" : "POST",
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    }),
+  );
+
+const connectionNames = async (token: string): Promise<string[]> => {
+  const response = await call(token, "/api/connections");
+  expect(response.status).toBe(200);
+  const rows: ReadonlyArray<{ address: string }> = await response.json();
+  return rows.map((row) => row.address);
+};
+
+describe("shared worker", () => {
+  it("refuses requests without a valid platform token", async () => {
+    const unsigned = await worker.handler(new Request("http://localhost/api/connections"));
+    expect(unsigned.status).toBe(401);
+    expect((await call("garbage", "/api/connections")).status).toBe(401);
+  });
+
+  it("keeps users apart inside a cell and forwards each caller's own token", async () => {
+    const alice = mint({ tenant: "agent-a", subject: "user:alice" });
+    const bob = mint({ tenant: "agent-a", subject: "user:bob" });
+
+    const added = await call(alice, "/api/openapi/specs", {
+      spec: { kind: "blob", value: TINY_SPEC },
+      slug: "tiny",
+      baseUrl: "",
+    });
+    expect(added.status).toBe(200);
+
+    for (const [token, name] of [
+      [alice, "alice"],
+      [bob, "bob"],
+    ] as const) {
+      const created = await call(token, "/api/connections", {
+        owner: "user",
+        name,
+        integration: "tiny",
+        template: "bearer",
+        value: `secret-${name}`,
+      });
+      expect(created.status).toBe(200);
+    }
+
+    const aliceSees = await connectionNames(alice);
+    const bobSees = await connectionNames(bob);
+    expect(aliceSees.some((address) => address.includes("alice"))).toBe(true);
+    expect(aliceSees.some((address) => address.includes("bob"))).toBe(false);
+    expect(bobSees.some((address) => address.includes("alice"))).toBe(false);
+
+    const stored = [...store.items];
+    expect(
+      stored.find(([, value]) => value === "secret-alice")?.[0].startsWith(`Bearer ${alice}|`),
+    ).toBe(true);
+    expect(
+      stored.find(([, value]) => value === "secret-bob")?.[0].startsWith(`Bearer ${bob}|`),
+    ).toBe(true);
+  });
+
+  it("refuses a tenant whose cell is not mounted", async () => {
+    const strict = makeSharedWorker({
+      cellsDir,
+      publicKey,
+      credentialsUrl: store.url,
+      webBaseUrl: "http://localhost",
+    });
+    const response = await strict.handler(
+      new Request("http://localhost/api/connections", {
+        headers: { authorization: `Bearer ${mint({ tenant: "agent-unmounted", subject: "" })}` },
+      }),
+    );
+    expect(response.status).toBe(503);
+    expect(existsSync(join(cellsDir, "agent-unmounted"))).toBe(false);
+
+    // An unmount can leave the bare mount point behind; that is still not a cell.
+    mkdirSync(join(cellsDir, "agent-unmounted"));
+    const leftover = await strict.handler(
+      new Request("http://localhost/api/connections", {
+        headers: { authorization: `Bearer ${mint({ tenant: "agent-unmounted", subject: "" })}` },
+      }),
+    );
+    expect(leftover.status).toBe(503);
+    expect(existsSync(join(cellsDir, "agent-unmounted", "data.db"))).toBe(false);
+    await strict.dispose();
+  });
+
+  it("gives each tenant its own cell", async () => {
+    const other = mint({ tenant: "agent-b", subject: "user:alice" });
+    expect(await connectionNames(other)).toEqual([]);
+    expect(existsSync(join(cellsDir, "agent-a", "data.db"))).toBe(true);
+    expect(existsSync(join(cellsDir, "agent-b", "data.db"))).toBe(true);
+  });
+
+  it("fences routes older than the epoch the cell has served", async () => {
+    expect(
+      (await call(mint({ tenant: "agent-c", subject: "", epoch: 2 }), "/api/connections")).status,
+    ).toBe(200);
+    expect(
+      (await call(mint({ tenant: "agent-c", subject: "", epoch: 1 }), "/api/connections")).status,
+    ).toBe(409);
+    expect(
+      (await call(mint({ tenant: "agent-c", subject: "", epoch: 3 }), "/api/connections")).status,
+    ).toBe(200);
+  });
+
+  it("closes a released cell and reopens it with its data intact", async () => {
+    const alice = mint({ tenant: "agent-a", subject: "user:alice" });
+    await worker.release("agent-a");
+    expect(await connectionNames(alice)).toEqual(
+      expect.arrayContaining([expect.stringContaining("alice")]),
+    );
+  });
+
+  it("serves concurrent callers across tenants with their own identities", async () => {
+    const tokens = Array.from({ length: 40 }, (_, index) =>
+      mint({ tenant: `agent-load-${index % 8}`, subject: `user:${index}` }),
+    );
+    const statuses = await Promise.all(
+      tokens.map(async (token) => (await call(token, "/api/connections")).status),
+    );
+    expect(statuses.every((status) => status === 200)).toBe(true);
+  });
+
+  it("drops a cell that fails to build instead of keeping its database open", async () => {
+    const misconfigured = makeSharedWorker({
+      cellsDir,
+      publicKey,
+      credentialsUrl: "http://store.example.com",
+      webBaseUrl: "http://localhost",
+      createCells: true,
+    });
+    const call = () =>
+      misconfigured.handler(
+        new Request("http://localhost/api/connections", {
+          headers: { authorization: `Bearer ${mint({ tenant: "agent-broken", subject: "" })}` },
+        }),
+      );
+    await expect(call()).rejects.toThrow();
+    await expect(call()).rejects.toThrow();
+    expect(misconfigured.openCells()).toBe(0);
+    await misconfigured.dispose();
+  });
+});
