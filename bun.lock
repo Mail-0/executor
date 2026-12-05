@@ -270,6 +270,30 @@
         "vitest": "catalog:",
       },
     },
+    "apps/host-shared": {
+      "name": "@executor-js/host-shared",
+      "version": "0.0.0",
+      "dependencies": {
+        "@effect/platform-bun": "catalog:",
+        "@executor-js/api": "workspace:*",
+        "@executor-js/fumadb": "workspace:*",
+        "@executor-js/plugin-graphql": "workspace:*",
+        "@executor-js/plugin-mcp": "workspace:*",
+        "@executor-js/plugin-openapi": "workspace:*",
+        "@executor-js/plugin-remote-secrets": "workspace:*",
+        "@executor-js/plugin-toolkits": "workspace:*",
+        "@executor-js/runtime-quickjs": "workspace:*",
+        "@executor-js/sdk": "workspace:*",
+        "@libsql/client": "catalog:",
+        "drizzle-orm": "catalog:",
+        "effect": "catalog:",
+      },
+      "devDependencies": {
+        "@effect/vitest": "catalog:",
+        "bun-types": "catalog:",
+        "vitest": "catalog:",
+      },
+    },
     "apps/local": {
       "name": "@executor-js/local",
       "version": "1.4.4",
@@ -1808,6 +1832,8 @@
     "@executor-js/host-mcp": ["@executor-js/host-mcp@workspace:packages/hosts/mcp"],
 
     "@executor-js/host-selfhost": ["@executor-js/host-selfhost@workspace:apps/host-selfhost"],
+
+    "@executor-js/host-shared": ["@executor-js/host-shared@workspace:apps/host-shared"],
 
     "@executor-js/integrations-registry": ["@executor-js/integrations-registry@workspace:packages/core/integrations-registry"],
 

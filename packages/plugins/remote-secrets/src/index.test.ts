@@ -1,9 +1,13 @@
 import { describe, expect, it } from "@effect/vitest";
-import { Effect, Layer } from "effect";
+import { Effect, Exit, Layer, Predicate, Schema } from "effect";
 import { HttpClient, HttpClientResponse } from "effect/unstable/http";
 import { ProviderItemId } from "@executor-js/sdk";
 
 import { makeRemoteProvider } from "./index";
+
+const decodeValue = Schema.decodeUnknownSync(
+  Schema.fromJsonString(Schema.Struct({ value: Schema.String })),
+);
 
 const storeLayer = (store: Map<string, string>, seen: string[]) =>
   Layer.succeed(HttpClient.HttpClient)(
@@ -17,10 +21,9 @@ const storeLayer = (store: Map<string, string>, seen: string[]) =>
           response =
             value === undefined ? new Response(null, { status: 404 }) : Response.json({ value });
         } else if (request.method === "PUT") {
-          const body =
-            request.body._tag === "Uint8Array"
-              ? JSON.parse(new TextDecoder().decode(request.body.body))
-              : {};
+          const body = Predicate.isTagged(request.body, "Uint8Array")
+            ? decodeValue(new TextDecoder().decode(request.body.body))
+            : { value: "" };
           store.set(id, body.value);
           response = new Response(null, { status: 204 });
         } else {
@@ -60,7 +63,7 @@ describe("remote secrets provider", () => {
         httpClientLayer: storeLayer(new Map(), []),
       });
       const exit = yield* Effect.exit(provider.get(ProviderItemId.make("oauth:org:x:y")));
-      expect(exit._tag).toBe("Failure");
+      expect(Exit.isFailure(exit)).toBe(true);
     }),
   );
 });

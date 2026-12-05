@@ -1,0 +1,139 @@
+import type { KeyObject } from "node:crypto";
+import { existsSync, mkdirSync } from "node:fs";
+import { join } from "node:path";
+
+import { makeCellApp, type CellApp } from "./cell-app";
+import { openCellDb } from "./cell-db";
+import { withCallerToken } from "./caller-token";
+import { admitEpoch } from "./epoch";
+import { bearerToken, verifyDispatchToken } from "./token";
+
+// ---------------------------------------------------------------------------
+// Shared worker: one process, many tenants. Each request carries a platform
+// signed {tenant, subject, epoch, exp}; the worker routes it to that tenant's
+// cell (its own SQLite file + Executor app), opening the cell on first use and
+// closing it after it has been idle. Mounting and leasing the disk under
+// `cellsDir/<tenant>` is the platform's job; the worker only refuses epochs
+// older than the one the cell has already served.
+// ---------------------------------------------------------------------------
+
+export interface SharedWorkerOptions {
+  readonly cellsDir: string;
+  readonly publicKey: KeyObject;
+  readonly credentialsUrl: string;
+  readonly webBaseUrl: string;
+  /** SQLite namespace of the cell schema. */
+  readonly namespace?: string;
+  readonly idleMs?: number;
+  /**
+   * Create a missing cell directory instead of answering 503. Off in
+   * production, where a missing directory means the tenant's disk is not
+   * mounted here and writing would land on the worker's local disk.
+   */
+  readonly createCells?: boolean;
+}
+
+export interface SharedWorker {
+  readonly handler: (request: Request) => Promise<Response>;
+  /** Close idle cells now (the sweep timer calls this). */
+  readonly sweep: () => Promise<void>;
+  /** Close one tenant's cell once its in-flight requests finish. */
+  readonly release: (tenant: string) => Promise<void>;
+  readonly openCells: () => number;
+  readonly dispose: () => Promise<void>;
+}
+
+interface Cell {
+  readonly app: Promise<CellApp>;
+  inFlight: number;
+  lastUsed: number;
+}
+
+const TENANT_ID = /^[A-Za-z0-9_-]{1,128}$/;
+
+const text = (status: number, body: string) => new Response(body, { status });
+
+export const makeSharedWorker = (options: SharedWorkerOptions): SharedWorker => {
+  const namespace = options.namespace ?? "executor_local";
+  const idleMs = options.idleMs ?? 10 * 60_000;
+  const cells = new Map<string, Cell>();
+
+  const open = (tenant: string): Cell => {
+    const existing = cells.get(tenant);
+    if (existing) return existing;
+    const cellDir = join(options.cellsDir, tenant);
+    const app = openCellDb(join(cellDir, "data.db"), namespace).then((db) =>
+      makeCellApp({
+        tenant,
+        db,
+        publicKey: options.publicKey,
+        credentialsUrl: options.credentialsUrl,
+        webBaseUrl: options.webBaseUrl,
+      }),
+    );
+    const cell: Cell = { app, inFlight: 0, lastUsed: Date.now() };
+    cells.set(tenant, cell);
+    app.then(
+      () => undefined,
+      () => {
+        cells.delete(tenant);
+      },
+    );
+    return cell;
+  };
+
+  const close = async (tenant: string, cell: Cell) => {
+    if (cells.get(tenant) !== cell || cell.inFlight > 0) return;
+    cells.delete(tenant);
+    await (await cell.app).dispose();
+  };
+
+  const handler = async (request: Request): Promise<Response> => {
+    const token = bearerToken(request);
+    const claims = token ? verifyDispatchToken(token, options.publicKey) : null;
+    if (!token || !claims) return text(401, "unauthorized");
+    if (!TENANT_ID.test(claims.tenant)) return text(400, "invalid tenant");
+    const cellDir = join(options.cellsDir, claims.tenant);
+    if (!existsSync(cellDir)) {
+      if (!options.createCells) return text(503, "cell not mounted");
+      mkdirSync(cellDir, { recursive: true });
+    }
+    if (!admitEpoch(cellDir, claims.epoch)) {
+      return text(409, "stale route epoch");
+    }
+    const cell = open(claims.tenant);
+    cell.inFlight += 1;
+    cell.lastUsed = Date.now();
+    return withCallerToken(token, async () => (await cell.app).handler(request)).finally(() => {
+      cell.inFlight -= 1;
+      cell.lastUsed = Date.now();
+    });
+  };
+
+  const sweep = async () => {
+    const cutoff = Date.now() - idleMs;
+    await Promise.all(
+      [...cells]
+        .filter(([, cell]) => cell.lastUsed < cutoff)
+        .map(([tenant, cell]) => close(tenant, cell)),
+    );
+  };
+
+  const timer = setInterval(() => void sweep(), Math.max(1_000, Math.min(idleMs, 60_000)));
+  timer.unref();
+
+  return {
+    handler,
+    sweep,
+    release: async (tenant) => {
+      const cell = cells.get(tenant);
+      if (cell) await close(tenant, cell);
+    },
+    openCells: () => cells.size,
+    dispose: async () => {
+      clearInterval(timer);
+      await Promise.all([...cells].map(async ([, cell]) => (await cell.app).dispose()));
+      cells.clear();
+    },
+  };
+};
