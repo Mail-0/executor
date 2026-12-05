@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -115,6 +115,16 @@ describe("shared worker", () => {
     );
     expect(response.status).toBe(503);
     expect(existsSync(join(cellsDir, "agent-unmounted"))).toBe(false);
+
+    // An unmount can leave the bare mount point behind; that is still not a cell.
+    mkdirSync(join(cellsDir, "agent-unmounted"));
+    const leftover = await strict.handler(
+      new Request("http://localhost/api/connections", {
+        headers: { authorization: `Bearer ${mint({ tenant: "agent-unmounted", subject: "" })}` },
+      }),
+    );
+    expect(leftover.status).toBe(503);
+    expect(existsSync(join(cellsDir, "agent-unmounted", "data.db"))).toBe(false);
     await strict.dispose();
   });
 

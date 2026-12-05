@@ -1,5 +1,5 @@
 import type { KeyObject } from "node:crypto";
-import { existsSync, mkdirSync } from "node:fs";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { makeCellApp, type CellApp } from "./cell-app";
@@ -13,7 +13,7 @@ import { bearerToken, verifyDispatchToken } from "./token";
 // signed {tenant, subject, epoch, exp}; the worker routes it to that tenant's
 // cell (its own SQLite file + Executor app), opening the cell on first use and
 // closing it after it has been idle. Mounting and leasing the disk under
-// `cellsDir/<tenant>` is the platform's job; the worker only refuses epochs
+// `cellsDir/<tenant>` (and writing its `CELL_MARKER`) is the platform's job; the worker only refuses epochs
 // older than the one the cell has already served.
 // ---------------------------------------------------------------------------
 
@@ -50,6 +50,13 @@ interface Cell {
 }
 
 const TENANT_ID = /^[A-Za-z0-9_-]{1,128}$/;
+
+/**
+ * Written by the platform onto the tenant's disk when it is provisioned. Its
+ * presence proves the disk is mounted: a bare directory left behind by an
+ * unmount is not enough.
+ */
+export const CELL_MARKER = ".executor-cell";
 
 const text = (status: number, body: string) => new Response(body, { status });
 
@@ -94,9 +101,10 @@ export const makeSharedWorker = (options: SharedWorkerOptions): SharedWorker => 
     if (!token || !claims) return text(401, "unauthorized");
     if (!TENANT_ID.test(claims.tenant)) return text(400, "invalid tenant");
     const cellDir = join(options.cellsDir, claims.tenant);
-    if (!existsSync(cellDir)) {
+    if (!existsSync(join(cellDir, CELL_MARKER))) {
       if (!options.createCells) return text(503, "cell not mounted");
       mkdirSync(cellDir, { recursive: true });
+      writeFileSync(join(cellDir, CELL_MARKER), "");
     }
     if (!admitEpoch(cellDir, claims.epoch)) {
       return text(409, "stale route epoch");
