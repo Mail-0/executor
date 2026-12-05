@@ -18,7 +18,13 @@ const worker = makeSharedWorker({
   webBaseUrl: required("EXECUTOR_WEB_BASE_URL"),
 });
 
-const server = Bun.serve({ port: Number(process.env.PORT ?? 4789), fetch: worker.handler });
+// Tool executions can wait on slow upstreams for minutes; Bun's default 10 s
+// idle timeout would drop the connection before the reply.
+const server = Bun.serve({
+  port: Number(process.env.PORT ?? 4789),
+  idleTimeout: 255,
+  fetch: worker.handler,
+});
 
 const shutdown = () => {
   void server
