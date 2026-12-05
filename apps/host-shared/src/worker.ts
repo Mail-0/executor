@@ -69,20 +69,19 @@ export const makeSharedWorker = (options: SharedWorkerOptions): SharedWorker => 
     const existing = cells.get(tenant);
     if (existing) return existing;
     const cellDir = join(options.cellsDir, tenant);
-    const app = openCellDb(join(cellDir, "data.db"), namespace).then(async (db) => {
-      try {
-        return makeCellApp({
+    const app = openCellDb(join(cellDir, "data.db"), namespace).then((db) => {
+      const built = Promise.resolve().then(() =>
+        makeCellApp({
           tenant,
           db,
           publicKey: options.publicKey,
           credentialsUrl: options.credentialsUrl,
           webBaseUrl: options.webBaseUrl,
-        });
-      } catch (cause) {
-        // A cell that fails to build must not keep its database open; the next request retries.
-        await db.close();
-        throw cause;
-      }
+        }),
+      );
+      // A cell that fails to build must not keep its database open; the next request retries.
+      built.then(undefined, () => db.close());
+      return built;
     });
     const cell: Cell = { app, inFlight: 0, lastUsed: Date.now() };
     cells.set(tenant, cell);
