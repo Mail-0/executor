@@ -97,10 +97,22 @@ const makeRemoteProvider = (config: RemoteSecretsPluginConfig): CredentialProvid
   };
 };
 
+const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
+
+/** Tokens and secret values cross this link, so it must be TLS unless it never leaves the host. */
+const isSecureStoreUrl = (url: string): boolean => {
+  const parsed = URL.parse(url);
+  if (!parsed) return false;
+  return (
+    parsed.protocol === "https:" ||
+    (parsed.protocol === "http:" && LOOPBACK_HOSTS.has(parsed.hostname))
+  );
+};
+
 export const remoteSecretsPlugin = definePlugin((options?: RemoteSecretsPluginConfig) => {
-  if (!options?.url) {
+  if (!options?.url || !isSecureStoreUrl(options.url)) {
     // oxlint-disable-next-line executor/no-try-catch-or-throw, executor/no-error-constructor -- boundary: a provider with no store is unusable; fail loud at construction
-    throw new Error("remoteSecretsPlugin requires a `url`");
+    throw new Error("remoteSecretsPlugin requires an https `url` (http only for loopback)");
   }
   return {
     id: "remoteSecrets" as const,
