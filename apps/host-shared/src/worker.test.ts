@@ -164,4 +164,24 @@ describe("shared worker", () => {
     );
     expect(statuses.every((status) => status === 200)).toBe(true);
   });
+
+  it("drops a cell that fails to build instead of keeping its database open", async () => {
+    const misconfigured = makeSharedWorker({
+      cellsDir,
+      publicKey,
+      credentialsUrl: "http://store.example.com",
+      webBaseUrl: "http://localhost",
+      createCells: true,
+    });
+    const call = () =>
+      misconfigured.handler(
+        new Request("http://localhost/api/connections", {
+          headers: { authorization: `Bearer ${mint({ tenant: "agent-broken", subject: "" })}` },
+        }),
+      );
+    await expect(call()).rejects.toThrow();
+    await expect(call()).rejects.toThrow();
+    expect(misconfigured.openCells()).toBe(0);
+    await misconfigured.dispose();
+  });
 });
