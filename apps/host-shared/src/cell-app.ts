@@ -120,9 +120,24 @@ export const makeCellApp = (options: CellAppOptions): CellApp => {
     ),
   });
 
+  // The approval page and the platform read and answer a paused browser-mode
+  // execution here, as the session's owner.
+  const approvals = async (request: Request): Promise<Response> => {
+    const principal = principalOf(request);
+    if (!principal) return new Response("unauthorized", { status: 401 });
+    return (
+      (await mcpSessions.handlePausedRequest(request, principal)) ??
+      (await mcpSessions.handleApprovalRequest(request, principal)) ??
+      new Response("not found", { status: 404 })
+    );
+  };
+
   const web = toWebHandler();
   return {
-    handler: web.handler,
+    handler: (request) =>
+      new URL(request.url).pathname.startsWith("/api/mcp-sessions/")
+        ? approvals(request)
+        : web.handler(request),
     dispose: async () => {
       await mcpSessions.close();
       await web.dispose();

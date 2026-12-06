@@ -70,6 +70,24 @@ describe("shared worker /mcp", () => {
     expect(response.status).toBe(401);
   });
 
+  it("serves paused-execution lookups to the session's owner only", async () => {
+    const { client, transport } = await connect(() => ({
+      tenant: "agent-m",
+      subject: "user:alice",
+    }));
+    const path = `/api/mcp-sessions/${transport.sessionId}/executions/missing`;
+    const get = (token?: string) =>
+      worker.handler(
+        new Request(`http://localhost${path}`, {
+          headers: token ? { authorization: `Bearer ${token}` } : {},
+        }),
+      );
+    expect((await get()).status).toBe(401);
+    expect((await get(mint({ tenant: "agent-m", subject: "user:alice" }))).status).toBe(404);
+    expect((await get(mint({ tenant: "agent-m", subject: "user:bob" }))).status).not.toBe(200);
+    await client.close();
+  });
+
   it("refuses another subject on an existing session", async () => {
     let subject = "user:alice";
     const { client } = await connect(() => ({ tenant: "agent-m", subject }));
