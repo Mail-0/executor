@@ -185,3 +185,40 @@ describe("shared worker", () => {
     await misconfigured.dispose();
   });
 });
+
+describe("shared worker cell claims", () => {
+  it("serves a cell only after claiming it, refuses one another worker holds, and releases on close", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "shared-worker-claims-"));
+    const events: string[] = [];
+    const claimable = new Set(["agent-free"]);
+    const claimed = makeSharedWorker({
+      cellsDir: dir,
+      publicKey,
+      credentialsUrl: store.url,
+      webBaseUrl: "http://localhost",
+      createCells: true,
+      claimCell: async (cellDir) => {
+        events.push(`claim ${cellDir.slice(dir.length + 1)}`);
+        return claimable.has(cellDir.slice(dir.length + 1));
+      },
+      releaseCell: async (cellDir) => {
+        events.push(`release ${cellDir.slice(dir.length + 1)}`);
+      },
+    });
+    const get = (tenant: string) =>
+      claimed.handler(
+        new Request("http://localhost/api/connections", {
+          headers: { authorization: `Bearer ${mint({ tenant, subject: "" })}` },
+        }),
+      );
+
+    expect((await get("agent-held")).status).toBe(503);
+    expect(claimed.openCells()).toBe(0);
+    expect((await get("agent-free")).status).toBe(200);
+    expect((await get("agent-free")).status).toBe(200);
+    await claimed.release("agent-free");
+    await claimed.dispose();
+
+    expect(events).toEqual(["claim agent-held", "claim agent-free", "release agent-free"]);
+  });
+});
