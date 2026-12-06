@@ -36,8 +36,11 @@ export interface SharedWorkerOptions {
    * shared-disk delegation). `false` means another worker holds it: 503.
    */
   readonly claimCell?: (cellDir: string) => Promise<boolean>;
-  /** Give the access taken by `claimCell` back once the cell is closed. */
-  readonly releaseCell?: (cellDir: string) => Promise<void>;
+  /**
+   * Give the access taken by `claimCell` back once the cell is closed. `false`
+   * keeps the claim, so a later close or shutdown tries again.
+   */
+  readonly releaseCell?: (cellDir: string) => Promise<boolean>;
 }
 
 export interface SharedWorker {
@@ -91,7 +94,11 @@ export const makeSharedWorker = (options: SharedWorkerOptions): SharedWorker => 
     const claimed = held.get(tenant);
     if (!claimed) return;
     held.delete(tenant);
-    if (await claimed) await options.releaseCell?.(join(options.cellsDir, tenant));
+    if (!(await claimed) || !options.releaseCell) return;
+    const cellDir = join(options.cellsDir, tenant);
+    if (await options.releaseCell(cellDir)) return;
+    console.error(`[shared-worker] could not release ${cellDir}; keeping the claim`);
+    if (!held.has(tenant)) held.set(tenant, claimed);
   };
 
   const open = (tenant: string): Cell => {

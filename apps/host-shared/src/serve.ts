@@ -33,11 +33,7 @@ const worker = makeSharedWorker({
   credentialsUrl: required("EXECUTOR_CREDENTIALS_URL"),
   webBaseUrl: required("EXECUTOR_WEB_BASE_URL"),
   claimCell: claimHook,
-  releaseCell: releaseHook
-    ? async (cellDir) => {
-        await releaseHook(cellDir);
-      }
-    : undefined,
+  releaseCell: releaseHook,
 });
 
 // Tool executions can wait on slow upstreams for minutes; Bun's default 10 s

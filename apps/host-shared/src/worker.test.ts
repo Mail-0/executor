@@ -203,6 +203,7 @@ describe("shared worker cell claims", () => {
       },
       releaseCell: async (cellDir) => {
         events.push(`release ${cellDir.slice(dir.length + 1)}`);
+        return true;
       },
     });
     const get = (tenant: string) =>
@@ -260,5 +261,34 @@ describe("shared worker claim release", () => {
     expect(events).toEqual(["claim", "release"]);
     await late.dispose();
     expect(events).toEqual(["claim", "release"]);
+  });
+});
+
+describe("shared worker failed release", () => {
+  it("keeps a claim whose release failed and retries it on shutdown", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "shared-worker-release-"));
+    const releases: boolean[] = [];
+    const flaky = makeSharedWorker({
+      cellsDir: dir,
+      publicKey,
+      credentialsUrl: store.url,
+      webBaseUrl: "http://localhost",
+      createCells: true,
+      claimCell: async () => true,
+      releaseCell: async () => {
+        const ok = releases.length > 0;
+        releases.push(ok);
+        return ok;
+      },
+    });
+    const response = await flaky.handler(
+      new Request("http://localhost/api/connections", {
+        headers: { authorization: `Bearer ${mint({ tenant: "agent-r", subject: "" })}` },
+      }),
+    );
+    expect(response.status).toBe(200);
+    await flaky.release("agent-r");
+    await flaky.dispose();
+    expect(releases).toEqual([false, true]);
   });
 });
