@@ -116,7 +116,9 @@ export const makeSharedWorker = (options: SharedWorkerOptions): SharedWorker => 
     app.then(
       () => undefined,
       () => {
+        if (cells.get(tenant) !== cell) return;
         cells.delete(tenant);
+        void unclaim(tenant);
       },
     );
     return cell;
@@ -146,6 +148,7 @@ export const makeSharedWorker = (options: SharedWorkerOptions): SharedWorker => 
     }
     if (!(await claim(claims.tenant))) return text(503, "cell held by another worker");
     if (!admitEpoch(cellDir, claims.epoch)) {
+      if (!cells.has(claims.tenant)) await unclaim(claims.tenant);
       return text(409, "stale route epoch");
     }
     const cell = open(claims.tenant);

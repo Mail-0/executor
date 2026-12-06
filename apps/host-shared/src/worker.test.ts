@@ -222,3 +222,43 @@ describe("shared worker cell claims", () => {
     expect(events).toEqual(["claim agent-held", "claim agent-free", "release agent-free"]);
   });
 });
+
+describe("shared worker claim release", () => {
+  it("gives back a claim taken for a request refused as stale", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "shared-worker-stale-"));
+    const events: string[] = [];
+    const make = () =>
+      makeSharedWorker({
+        cellsDir: dir,
+        publicKey,
+        credentialsUrl: store.url,
+        webBaseUrl: "http://localhost",
+        createCells: true,
+        claimCell: async () => {
+          events.push("claim");
+          return true;
+        },
+        releaseCell: async () => {
+          events.push("release");
+          return true;
+        },
+      });
+    const get = (target: SharedWorker, epoch: number) =>
+      target.handler(
+        new Request("http://localhost/api/connections", {
+          headers: { authorization: `Bearer ${mint({ tenant: "agent-s", subject: "", epoch })}` },
+        }),
+      );
+
+    const current = make();
+    expect((await get(current, 5)).status).toBe(200);
+    await current.dispose();
+    events.length = 0;
+
+    const late = make();
+    expect((await get(late, 3)).status).toBe(409);
+    expect(events).toEqual(["claim", "release"]);
+    await late.dispose();
+    expect(events).toEqual(["claim", "release"]);
+  });
+});
