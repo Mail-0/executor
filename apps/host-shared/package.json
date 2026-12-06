@@ -16,6 +16,7 @@
     "@effect/platform-bun": "catalog:",
     "@executor-js/api": "workspace:*",
     "@executor-js/fumadb": "workspace:*",
+    "@executor-js/host-mcp": "workspace:*",
     "@executor-js/plugin-graphql": "workspace:*",
     "@executor-js/plugin-mcp": "workspace:*",
     "@executor-js/plugin-openapi": "workspace:*",
@@ -29,6 +30,7 @@
   },
   "devDependencies": {
     "@effect/vitest": "catalog:",
+    "@modelcontextprotocol/sdk": "^1.29.0",
     "bun-types": "catalog:",
     "vitest": "catalog:"
   }

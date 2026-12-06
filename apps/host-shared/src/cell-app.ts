@@ -13,9 +13,15 @@ import {
   PluginsProvider,
   textFailureStrategy,
   Unauthorized,
+  makeMcpBuildServer,
   type ExecutorDbHandle,
   type Principal,
 } from "@executor-js/api/server";
+import { authenticated, McpAuthProvider, unauthorized } from "@executor-js/host-mcp";
+import {
+  inMemoryMcpSessionsLayer,
+  makeInMemoryMcpSessionStore,
+} from "@executor-js/host-mcp/in-memory-session-store";
 import { makeQuickJsExecutor } from "@executor-js/runtime-quickjs";
 
 import { sharedPlugins } from "./plugins";
@@ -49,40 +55,62 @@ const principalFor = (tenant: string, subject: string): Principal => ({
 
 /** One tenant's Executor app, bound to that tenant's cell and nothing else. */
 export const makeCellApp = (options: CellAppOptions): CellApp => {
+  const principalOf = (request: Request): Principal | null => {
+    const token = bearerToken(request);
+    const claims = token ? verifyDispatchToken(token, options.publicKey) : null;
+    return claims && claims.tenant === options.tenant
+      ? principalFor(claims.tenant, claims.subject)
+      : null;
+  };
+
   const identity = Layer.succeed(IdentityProvider)({
     authenticate: (request) => {
-      const token = bearerToken(request);
-      const claims = token ? verifyDispatchToken(token, options.publicKey) : null;
-      return claims && claims.tenant === options.tenant
-        ? Effect.succeed(principalFor(claims.tenant, claims.subject))
-        : Effect.fail(new Unauthorized({}));
+      const principal = principalOf(request);
+      return principal ? Effect.succeed(principal) : Effect.fail(new Unauthorized({}));
     },
   });
 
-  const plugins = sharedPlugins(options.credentialsUrl);
+  const db = Layer.succeed(DbProvider)(options.db);
+  const codeExecutor = Layer.sync(CodeExecutorProvider, () => makeQuickJsExecutor());
+  const pluginsProvider = Layer.succeed(PluginsProvider)({
+    plugins: (context) =>
+      sharedPlugins(
+        options.credentialsUrl,
+        context?.mcpResource?.kind === "toolkit" ? context.mcpResource.slug : undefined,
+      ),
+  });
+  const hostConfig = Layer.succeed(HostConfig)({
+    allowLocalNetwork: false,
+    webBaseUrl: options.webBaseUrl,
+    oauthCallbackPath: "/api/oauth/callback",
+  });
+
+  // `/mcp` sessions live in this cell's process and are owned by the
+  // (tenant, subject) that opened them; each request re-presents a fresh token.
+  const mcpSessions = makeInMemoryMcpSessionStore(
+    makeMcpBuildServer(
+      Layer.mergeAll(db, pluginsProvider, hostConfig, codeExecutor, EngineDecoratorNoop),
+    ),
+    { webBaseUrl: options.webBaseUrl },
+  );
+  const mcpAuth = Layer.succeed(McpAuthProvider)({
+    discoveryRoutes: [],
+    resourceMetadataUrl: (request) =>
+      `${new URL(request.url).origin}/.well-known/oauth-protected-resource`,
+    authenticate: (request) => {
+      const principal = principalOf(request);
+      return Effect.succeed(principal ? authenticated(principal) : unauthorized());
+    },
+  });
+
   const { toWebHandler } = ExecutorApp.make({
-    plugins,
+    plugins: sharedPlugins(options.credentialsUrl),
     providers: {
       identity,
-      db: Layer.succeed(DbProvider)(options.db),
-      engine: {
-        codeExecutor: Layer.sync(CodeExecutorProvider, () => makeQuickJsExecutor()),
-        decorator: EngineDecoratorNoop,
-      },
-      plugins: {
-        provider: Layer.succeed(PluginsProvider)({
-          plugins: (context) =>
-            sharedPlugins(
-              options.credentialsUrl,
-              context?.mcpResource?.kind === "toolkit" ? context.mcpResource.slug : undefined,
-            ),
-        }),
-        config: Layer.succeed(HostConfig)({
-          allowLocalNetwork: false,
-          webBaseUrl: options.webBaseUrl,
-          oauthCallbackPath: "/api/oauth/callback",
-        }),
-      },
+      db,
+      engine: { codeExecutor, decorator: EngineDecoratorNoop },
+      plugins: { provider: pluginsProvider, config: hostConfig },
+      mcp: { auth: mcpAuth, sessions: inMemoryMcpSessionsLayer(mcpSessions) },
       errorCapture: consoleErrorCapture("shared"),
     },
     config: { mountPrefix: "/api", failure: textFailureStrategy },
@@ -96,6 +124,7 @@ export const makeCellApp = (options: CellAppOptions): CellApp => {
   return {
     handler: web.handler,
     dispose: async () => {
+      await mcpSessions.close();
       await web.dispose();
       await options.db.close();
     },
