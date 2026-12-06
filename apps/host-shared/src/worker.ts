@@ -72,6 +72,7 @@ export const makeSharedWorker = (options: SharedWorkerOptions): SharedWorker => 
   const idleMs = options.idleMs ?? 10 * 60_000;
   const cells = new Map<string, Cell>();
   const held = new Map<string, Promise<boolean>>();
+  const closing = new Set<Promise<void>>();
 
   const claim = (tenant: string): Promise<boolean> => {
     const claimCell = options.claimCell;
@@ -127,8 +128,13 @@ export const makeSharedWorker = (options: SharedWorkerOptions): SharedWorker => 
   const close = async (tenant: string, cell: Cell) => {
     if (cells.get(tenant) !== cell || cell.inFlight > 0) return;
     cells.delete(tenant);
-    await (await cell.app).dispose();
-    if (!cells.has(tenant)) await unclaim(tenant);
+    const closed = cell.app
+      .then((app) => app.dispose())
+      .then(async () => {
+        if (!cells.has(tenant)) await unclaim(tenant);
+      });
+    closing.add(closed);
+    await closed.finally(() => closing.delete(closed));
   };
 
   const handler = async (request: Request): Promise<Response> => {
@@ -184,6 +190,8 @@ export const makeSharedWorker = (options: SharedWorkerOptions): SharedWorker => 
       clearInterval(timer);
       await Promise.all([...cells].map(async ([, cell]) => (await cell.app).dispose()));
       cells.clear();
+      // A cell closing on its own still has its database open; give its claim back after.
+      await Promise.allSettled([...closing]);
       await Promise.all([...held.keys()].map(unclaim));
     },
   };
