@@ -101,6 +101,10 @@ export const makeSharedWorker = (options: SharedWorkerOptions): SharedWorker => 
   };
 
   const handler = async (request: Request): Promise<Response> => {
+    // Liveness for the load balancer: no tenant, no data.
+    if (request.method === "GET" && new URL(request.url).pathname === "/api/health") {
+      return text(200, "ok");
+    }
     const token = bearerToken(request);
     const claims = token ? verifyDispatchToken(token, options.publicKey) : null;
     if (!token || !claims) return text(401, "unauthorized");
