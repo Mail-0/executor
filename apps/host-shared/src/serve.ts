@@ -11,11 +11,29 @@ const required = (name: string): string => {
   return value;
 };
 
+// Optional shell hooks around a cell's lifetime, run as `sh -c "$HOOK" _ <cellDir>`;
+// on a shared disk they take and give back the cell's write delegation.
+const hook = (name: string) => {
+  const command = process.env[name]?.trim();
+  if (!command) return undefined;
+  return async (cellDir: string): Promise<boolean> => {
+    const proc = Bun.spawn(["sh", "-c", command, "_", cellDir], {
+      stdout: "inherit",
+      stderr: "inherit",
+    });
+    return (await proc.exited) === 0;
+  };
+};
+const claimHook = hook("EXECUTOR_CELL_CLAIM_COMMAND");
+const releaseHook = hook("EXECUTOR_CELL_RELEASE_COMMAND");
+
 const worker = makeSharedWorker({
   cellsDir: required("EXECUTOR_CELLS_DIR"),
   publicKey: createPublicKey(required("EXECUTOR_PLATFORM_PUBLIC_KEY")),
   credentialsUrl: required("EXECUTOR_CREDENTIALS_URL"),
   webBaseUrl: required("EXECUTOR_WEB_BASE_URL"),
+  claimCell: claimHook,
+  releaseCell: releaseHook,
 });
 
 // Tool executions can wait on slow upstreams for minutes; Bun's default 10 s

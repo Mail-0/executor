@@ -31,6 +31,16 @@ export interface SharedWorkerOptions {
    * mounted here and writing would land on the worker's local disk.
    */
   readonly createCells?: boolean;
+  /**
+   * Take exclusive write access to a cell directory before serving it (e.g. a
+   * shared-disk delegation). `false` means another worker holds it: 503.
+   */
+  readonly claimCell?: (cellDir: string) => Promise<boolean>;
+  /**
+   * Give the access taken by `claimCell` back once the cell is closed. `false`
+   * keeps the claim, so a later close or shutdown tries again.
+   */
+  readonly releaseCell?: (cellDir: string) => Promise<boolean>;
 }
 
 export interface SharedWorker {
@@ -64,6 +74,32 @@ export const makeSharedWorker = (options: SharedWorkerOptions): SharedWorker => 
   const namespace = options.namespace ?? "executor_local";
   const idleMs = options.idleMs ?? 10 * 60_000;
   const cells = new Map<string, Cell>();
+  const held = new Map<string, Promise<boolean>>();
+  const closing = new Set<Promise<void>>();
+
+  const claim = (tenant: string): Promise<boolean> => {
+    const claimCell = options.claimCell;
+    if (!claimCell) return Promise.resolve(true);
+    const existing = held.get(tenant);
+    if (existing) return existing;
+    const claimed = claimCell(join(options.cellsDir, tenant));
+    held.set(tenant, claimed);
+    claimed.then((ok) => {
+      if (!ok && held.get(tenant) === claimed) held.delete(tenant);
+    });
+    return claimed;
+  };
+
+  const unclaim = async (tenant: string) => {
+    const claimed = held.get(tenant);
+    if (!claimed) return;
+    held.delete(tenant);
+    if (!(await claimed) || !options.releaseCell) return;
+    const cellDir = join(options.cellsDir, tenant);
+    if (await options.releaseCell(cellDir)) return;
+    console.error(`[shared-worker] could not release ${cellDir}; keeping the claim`);
+    if (!held.has(tenant)) held.set(tenant, claimed);
+  };
 
   const open = (tenant: string): Cell => {
     const existing = cells.get(tenant);
@@ -88,7 +124,9 @@ export const makeSharedWorker = (options: SharedWorkerOptions): SharedWorker => 
     app.then(
       () => undefined,
       () => {
+        if (cells.get(tenant) !== cell) return;
         cells.delete(tenant);
+        void unclaim(tenant);
       },
     );
     return cell;
@@ -97,7 +135,13 @@ export const makeSharedWorker = (options: SharedWorkerOptions): SharedWorker => 
   const close = async (tenant: string, cell: Cell) => {
     if (cells.get(tenant) !== cell || cell.inFlight > 0) return;
     cells.delete(tenant);
-    await (await cell.app).dispose();
+    const closed = cell.app
+      .then((app) => app.dispose())
+      .then(async () => {
+        if (!cells.has(tenant)) await unclaim(tenant);
+      });
+    closing.add(closed);
+    await closed.finally(() => closing.delete(closed));
   };
 
   const handler = async (request: Request): Promise<Response> => {
@@ -115,7 +159,9 @@ export const makeSharedWorker = (options: SharedWorkerOptions): SharedWorker => 
       mkdirSync(cellDir, { recursive: true });
       writeFileSync(join(cellDir, CELL_MARKER), "");
     }
+    if (!(await claim(claims.tenant))) return text(503, "cell held by another worker");
     if (!admitEpoch(cellDir, claims.epoch)) {
+      if (!cells.has(claims.tenant)) await unclaim(claims.tenant);
       return text(409, "stale route epoch");
     }
     const cell = open(claims.tenant);
@@ -151,6 +197,9 @@ export const makeSharedWorker = (options: SharedWorkerOptions): SharedWorker => 
       clearInterval(timer);
       await Promise.all([...cells].map(async ([, cell]) => (await cell.app).dispose()));
       cells.clear();
+      // A cell closing on its own still has its database open; give its claim back after.
+      await Promise.allSettled([...closing]);
+      await Promise.all([...held.keys()].map(unclaim));
     },
   };
 };

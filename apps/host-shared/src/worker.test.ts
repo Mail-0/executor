@@ -185,3 +185,110 @@ describe("shared worker", () => {
     await misconfigured.dispose();
   });
 });
+
+describe("shared worker cell claims", () => {
+  it("serves a cell only after claiming it, refuses one another worker holds, and releases on close", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "shared-worker-claims-"));
+    const events: string[] = [];
+    const claimable = new Set(["agent-free"]);
+    const claimed = makeSharedWorker({
+      cellsDir: dir,
+      publicKey,
+      credentialsUrl: store.url,
+      webBaseUrl: "http://localhost",
+      createCells: true,
+      claimCell: async (cellDir) => {
+        events.push(`claim ${cellDir.slice(dir.length + 1)}`);
+        return claimable.has(cellDir.slice(dir.length + 1));
+      },
+      releaseCell: async (cellDir) => {
+        events.push(`release ${cellDir.slice(dir.length + 1)}`);
+        return true;
+      },
+    });
+    const get = (tenant: string) =>
+      claimed.handler(
+        new Request("http://localhost/api/connections", {
+          headers: { authorization: `Bearer ${mint({ tenant, subject: "" })}` },
+        }),
+      );
+
+    expect((await get("agent-held")).status).toBe(503);
+    expect(claimed.openCells()).toBe(0);
+    expect((await get("agent-free")).status).toBe(200);
+    expect((await get("agent-free")).status).toBe(200);
+    await claimed.release("agent-free");
+    await claimed.dispose();
+
+    expect(events).toEqual(["claim agent-held", "claim agent-free", "release agent-free"]);
+  });
+});
+
+describe("shared worker claim release", () => {
+  it("gives back a claim taken for a request refused as stale", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "shared-worker-stale-"));
+    const events: string[] = [];
+    const make = () =>
+      makeSharedWorker({
+        cellsDir: dir,
+        publicKey,
+        credentialsUrl: store.url,
+        webBaseUrl: "http://localhost",
+        createCells: true,
+        claimCell: async () => {
+          events.push("claim");
+          return true;
+        },
+        releaseCell: async () => {
+          events.push("release");
+          return true;
+        },
+      });
+    const get = (target: SharedWorker, epoch: number) =>
+      target.handler(
+        new Request("http://localhost/api/connections", {
+          headers: { authorization: `Bearer ${mint({ tenant: "agent-s", subject: "", epoch })}` },
+        }),
+      );
+
+    const current = make();
+    expect((await get(current, 5)).status).toBe(200);
+    await current.dispose();
+    events.length = 0;
+
+    const late = make();
+    expect((await get(late, 3)).status).toBe(409);
+    expect(events).toEqual(["claim", "release"]);
+    await late.dispose();
+    expect(events).toEqual(["claim", "release"]);
+  });
+});
+
+describe("shared worker failed release", () => {
+  it("keeps a claim whose release failed and retries it on shutdown", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "shared-worker-release-"));
+    const releases: boolean[] = [];
+    const flaky = makeSharedWorker({
+      cellsDir: dir,
+      publicKey,
+      credentialsUrl: store.url,
+      webBaseUrl: "http://localhost",
+      createCells: true,
+      claimCell: async () => true,
+      releaseCell: async () => {
+        const ok = releases.length > 0;
+        releases.push(ok);
+        return ok;
+      },
+    });
+    const response = await flaky.handler(
+      new Request("http://localhost/api/connections", {
+        headers: { authorization: `Bearer ${mint({ tenant: "agent-r", subject: "" })}` },
+      }),
+    );
+    expect(response.status).toBe(200);
+    await flaky.release("agent-r");
+    await flaky.dispose();
+    expect(releases).toEqual([false, true]);
+  });
+});
