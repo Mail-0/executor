@@ -12,7 +12,10 @@ import { bearerToken, verifyDispatchToken } from "./token";
 // Shared worker: one process, many tenants. Each request carries a platform
 // signed {tenant, subject, epoch, exp}; the worker routes it to that tenant's
 // cell (its own SQLite file + Executor app), opening the cell on first use and
-// closing it after it has been idle. Mounting and leasing the disk under
+// closing it after it has been idle. A `/mcp` session is closed by its owner's
+// DELETE; the sweep also closes any session unused for `sessionIdleMs`, and a
+// cell holds at most `maxSessionsPerCell`, so a client that never closes its
+// sessions cannot keep them in memory while the cell stays busy. Mounting and leasing the disk under
 // `cellsDir/<tenant>` (and writing its `CELL_MARKER`) is the platform's job; the worker only refuses epochs
 // older than the one the cell has already served.
 // ---------------------------------------------------------------------------
@@ -25,6 +28,10 @@ export interface SharedWorkerOptions {
   /** SQLite namespace of the cell schema. */
   readonly namespace?: string;
   readonly idleMs?: number;
+  /** How long an unused `/mcp` session is kept while its cell stays open. Defaults to 30 minutes. */
+  readonly sessionIdleMs?: number;
+  /** Most `/mcp` sessions one cell holds (default 256); the least recently used idle one makes room. */
+  readonly maxSessionsPerCell?: number;
   /**
    * Create a missing cell directory instead of answering 503. Off in
    * production, where a missing directory means the tenant's disk is not
@@ -45,11 +52,13 @@ export interface SharedWorkerOptions {
 
 export interface SharedWorker {
   readonly handler: (request: Request) => Promise<Response>;
-  /** Close idle cells now (the sweep timer calls this). */
+  /** Close idle cells and idle `/mcp` sessions now (the sweep timer calls this). */
   readonly sweep: () => Promise<void>;
   /** Close one tenant's cell once its in-flight requests finish. */
   readonly release: (tenant: string) => Promise<void>;
   readonly openCells: () => number;
+  /** Live `/mcp` sessions across the open cells. */
+  readonly openSessions: () => Promise<number>;
   readonly dispose: () => Promise<void>;
 }
 
@@ -73,6 +82,8 @@ const text = (status: number, body: string) => new Response(body, { status });
 export const makeSharedWorker = (options: SharedWorkerOptions): SharedWorker => {
   const namespace = options.namespace ?? "executor_local";
   const idleMs = options.idleMs ?? 10 * 60_000;
+  const sessionIdleMs = options.sessionIdleMs ?? 30 * 60_000;
+  const maxSessions = options.maxSessionsPerCell ?? 256;
   const cells = new Map<string, Cell>();
   const held = new Map<string, Promise<boolean>>();
   const closing = new Set<Promise<void>>();
@@ -113,6 +124,8 @@ export const makeSharedWorker = (options: SharedWorkerOptions): SharedWorker => 
           publicKey: options.publicKey,
           credentialsUrl: options.credentialsUrl,
           webBaseUrl: options.webBaseUrl,
+          sessionIdleMs,
+          maxSessions,
         }),
       );
       // A cell that fails to build must not keep its database open; the next request retries.
@@ -180,9 +193,21 @@ export const makeSharedWorker = (options: SharedWorkerOptions): SharedWorker => 
         .filter(([, cell]) => cell.lastUsed < cutoff)
         .map(([tenant, cell]) => close(tenant, cell)),
     );
+    // A cell that failed to open has no sessions; its own handler drops it.
+    await Promise.all(
+      [...cells.values()].map((cell) =>
+        cell.app.then(
+          (app) => app.sweepSessions(),
+          () => undefined,
+        ),
+      ),
+    );
   };
 
-  const timer = setInterval(() => void sweep(), Math.max(1_000, Math.min(idleMs, 60_000)));
+  const timer = setInterval(
+    () => void sweep(),
+    Math.max(1_000, Math.min(idleMs, sessionIdleMs, 60_000)),
+  );
   timer.unref();
 
   return {
@@ -193,6 +218,17 @@ export const makeSharedWorker = (options: SharedWorkerOptions): SharedWorker => 
       if (cell) await close(tenant, cell);
     },
     openCells: () => cells.size,
+    openSessions: async () => {
+      const counts = await Promise.all(
+        [...cells.values()].map((cell) =>
+          cell.app.then(
+            (app) => app.openSessions(),
+            () => 0,
+          ),
+        ),
+      );
+      return counts.reduce((total, count) => total + count, 0);
+    },
     dispose: async () => {
       clearInterval(timer);
       await Promise.all([...cells].map(async ([, cell]) => (await cell.app).dispose()));

@@ -50,6 +50,12 @@ import type { BrowserApprovalStore } from "./tool-server";
 // `dispatch` returns the transport `Response` to pass through, or:
 //   - "not-found" (unknown session id)              -> envelope renders 404 -32001
 //   - "forbidden" (session owned by another bearer) -> envelope renders 403 -32003
+//
+// Reclaim: a client ends its session with an owner-authenticated DELETE. A host
+// that cannot rely on that (many tenants, clients that vanish) sets `idleMs` and
+// `maxSessions`: `sweep()` closes sessions unused for `idleMs`, and a create at
+// the cap closes the least recently used idle session first, or is refused with
+// 503 when every session has a request in flight.
 // ---------------------------------------------------------------------------
 
 /** Engine construction failed for a principal. The store surfaces it as a 500. */
@@ -104,8 +110,30 @@ export interface InMemoryMcpSessionStore {
     request: Request,
     principal?: Principal,
   ) => Promise<Response | null>;
+  /** Close sessions with no request in flight that were last used `idleMs` ago or earlier. */
+  readonly sweep: () => Promise<void>;
+  /** Live sessions. */
+  readonly size: () => number;
   /** Dispose every live session — wire into the host's shutdown (not a seam). */
   readonly close: () => Promise<void>;
+}
+
+export interface InMemoryMcpSessionStoreOptions {
+  // The host's pinned public origin, used to build browser-approval URLs the
+  // human opens. When set (e.g. a public-internet self-host behind a reverse
+  // proxy) it is preferred over the request URL — whose host would be the
+  // internal bind address (127.0.0.1:PORT), unreachable for the user. Omit it on
+  // loopback hosts (local/desktop), where the request URL is already correct.
+  readonly webBaseUrl?: string;
+  /** How long an unused session is kept before `sweep()` closes it. Unset: never. */
+  readonly idleMs?: number;
+  /** Most sessions held at once. Unset: unbounded. */
+  readonly maxSessions?: number;
+}
+
+interface SessionUse {
+  inFlight: number;
+  lastUsed: number;
 }
 
 const ignoreClose = (close: (() => Promise<void>) | undefined): Promise<void> =>
@@ -150,17 +178,15 @@ const sessionOwnerMatches = (
  */
 export const makeInMemoryMcpSessionStore = (
   buildServer: McpBuildServer,
-  // The host's pinned public origin, used to build browser-approval URLs the
-  // human opens. When set (e.g. a public-internet self-host behind a reverse
-  // proxy) it is preferred over the request URL — whose host would be the
-  // internal bind address (127.0.0.1:PORT), unreachable for the user. Omit it on
-  // loopback hosts (local/desktop), where the request URL is already correct.
-  options: { readonly webBaseUrl?: string } = {},
+  options: InMemoryMcpSessionStoreOptions = {},
 ): InMemoryMcpSessionStore => {
   const transports = new Map<string, WebStandardStreamableHTTPServerTransport>();
   const servers = new Map<string, McpServer>();
   const owners = new Map<string, SessionOwner>();
   const engines = new Map<string, ExecutionEngine<Cause.YieldableError>>();
+  const uses = new Map<string, SessionUse>();
+  // Creates that passed the cap check but have not minted their session id yet.
+  let opening = 0;
   const approvals: InProcessBrowserApprovalStore = makeInProcessBrowserApprovalStore();
 
   const dispose = async (id: string, opts: { transport?: boolean; server?: boolean } = {}) => {
@@ -170,6 +196,7 @@ export const makeInMemoryMcpSessionStore = (
     servers.delete(id);
     owners.delete(id);
     engines.delete(id);
+    uses.delete(id);
     if (opts.transport) await ignoreClose(transport ? () => transport.close() : undefined);
     if (opts.server) await ignoreClose(server ? () => server.close() : undefined);
   };
@@ -210,7 +237,38 @@ export const makeInMemoryMcpSessionStore = (
     const owner = owners.get(sessionId);
     if (!transport || !owner) return Effect.succeed("not-found");
     if (!sessionOwnerMatches(owner, principal, resource)) return Effect.succeed("forbidden");
-    return runHandleRequest(transport, request);
+    const use = uses.get(sessionId);
+    if (use) {
+      use.inFlight += 1;
+      use.lastUsed = Date.now();
+    }
+    return runHandleRequest(transport, request).pipe(
+      Effect.ensuring(
+        Effect.sync(() => {
+          if (!use) return;
+          use.inFlight -= 1;
+          use.lastUsed = Date.now();
+        }),
+      ),
+    );
+  };
+
+  const closeSession = (id: string) => dispose(id, { transport: true, server: true });
+
+  /** Make room for one more session; false when the store is full of busy sessions. */
+  const admit = async (): Promise<boolean> => {
+    const max = options.maxSessions;
+    if (max === undefined || uses.size + opening < max) return true;
+    let oldest: string | null = null;
+    let oldestUsed = Infinity;
+    for (const [id, use] of uses) {
+      if (use.inFlight > 0 || use.lastUsed >= oldestUsed) continue;
+      oldest = id;
+      oldestUsed = use.lastUsed;
+    }
+    if (oldest === null) return false;
+    await closeSession(oldest);
+    return uses.size + opening < max;
   };
 
   /**
@@ -250,7 +308,13 @@ export const makeInMemoryMcpSessionStore = (
     request: Request,
   ): Effect.Effect<McpDispatchResult> => {
     let createdSessionId: string | null = null;
-    return buildServer(principal, {
+    // The create holds a slot from the cap check until its session is counted.
+    let holdsSlot = false;
+    const counted = (): void => {
+      if (holdsSlot) opening -= 1;
+      holdsSlot = false;
+    };
+    const open = buildServer(principal, {
       ...buildOptionsFor(request, () => createdSessionId),
       resource,
     }).pipe(
@@ -265,6 +329,8 @@ export const makeInMemoryMcpSessionStore = (
               servers.set(sid, mcpServer);
               owners.set(sid, { principal, resource });
               engines.set(sid, engine);
+              uses.set(sid, { inFlight: 0, lastUsed: Date.now() });
+              counted();
             },
             onsessionclosed: (sid) => void dispose(sid, { server: true }),
           });
@@ -286,6 +352,18 @@ export const makeInMemoryMcpSessionStore = (
         Effect.succeed(jsonRpcError(500, -32603, "Internal server error")),
       ),
     );
+    return Effect.promise(admit).pipe(
+      Effect.flatMap((admitted) => {
+        if (!admitted) {
+          return Effect.succeed<McpDispatchResult>(
+            jsonRpcError(503, -32000, "Too many MCP sessions in use"),
+          );
+        }
+        opening += 1;
+        holdsSlot = true;
+        return open.pipe(Effect.ensuring(Effect.sync(counted)));
+      }),
+    );
   };
 
   const store: McpSessionStore["Service"] = {
@@ -304,6 +382,9 @@ export const makeInMemoryMcpSessionStore = (
     const owner = owners.get(sessionId);
     if (!owner) return "not-found";
     if (principal && !principalOwns(owner.principal, principal)) return "forbidden";
+    // A human reading or answering a pause keeps the session that holds it.
+    const use = uses.get(sessionId);
+    if (use) use.lastUsed = Date.now();
     return "allowed";
   };
 
@@ -376,6 +457,16 @@ export const makeInMemoryMcpSessionStore = (
     store,
     handlePausedRequest,
     handleApprovalRequest,
+    sweep: async () => {
+      if (options.idleMs === undefined) return;
+      const cutoff = Date.now() - options.idleMs;
+      await Promise.all(
+        [...uses]
+          .filter(([, use]) => use.inFlight === 0 && use.lastUsed <= cutoff)
+          .map(([id]) => closeSession(id)),
+      );
+    },
+    size: () => uses.size,
     close: async () => {
       const ids = new Set([...transports.keys(), ...servers.keys()]);
       await Promise.all([...ids].map((id) => dispose(id, { transport: true, server: true })));

@@ -36,10 +36,15 @@ export interface CellAppOptions {
   readonly publicKey: KeyObject;
   readonly credentialsUrl: string;
   readonly webBaseUrl: string;
+  readonly sessionIdleMs: number;
+  readonly maxSessions: number;
 }
 
 export interface CellApp {
   readonly handler: (request: Request) => Promise<Response>;
+  /** Close this cell's abandoned `/mcp` sessions. */
+  readonly sweepSessions: () => Promise<void>;
+  readonly openSessions: () => number;
   readonly dispose: () => Promise<void>;
 }
 
@@ -87,11 +92,17 @@ export const makeCellApp = (options: CellAppOptions): CellApp => {
 
   // `/mcp` sessions live in this cell's process and are owned by the
   // (tenant, subject) that opened them; each request re-presents a fresh token.
+  // A session ends on its owner's DELETE; one the client never closed is closed
+  // after `sessionIdleMs` unused, and the cell holds at most `maxSessions`.
   const mcpSessions = makeInMemoryMcpSessionStore(
     makeMcpBuildServer(
       Layer.mergeAll(db, pluginsProvider, hostConfig, codeExecutor, EngineDecoratorNoop),
     ),
-    { webBaseUrl: options.webBaseUrl },
+    {
+      webBaseUrl: options.webBaseUrl,
+      idleMs: options.sessionIdleMs,
+      maxSessions: options.maxSessions,
+    },
   );
   const mcpAuth = Layer.succeed(McpAuthProvider)({
     discoveryRoutes: [],
@@ -138,6 +149,8 @@ export const makeCellApp = (options: CellAppOptions): CellApp => {
       new URL(request.url).pathname.startsWith("/api/mcp-sessions/")
         ? approvals(request)
         : web.handler(request),
+    sweepSessions: mcpSessions.sweep,
+    openSessions: mcpSessions.size,
     dispose: async () => {
       await mcpSessions.close();
       await web.dispose();
