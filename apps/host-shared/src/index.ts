@@ -1,5 +1,6 @@
 export {
   CELL_MARKER,
+  CELL_RELEASE_PATH,
   makeSharedWorker,
   type SharedWorker,
   type SharedWorkerOptions,
