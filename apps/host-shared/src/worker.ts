@@ -6,13 +6,14 @@ import { makeCellApp, type CellApp } from "./cell-app";
 import { openCellDb } from "./cell-db";
 import { withCallerToken } from "./caller-token";
 import { admitEpoch } from "./epoch";
-import { bearerToken, verifyDispatchToken } from "./token";
+import { bearerToken, verifyDispatchToken, type DispatchClaims } from "./token";
 
 // ---------------------------------------------------------------------------
 // Shared worker: one process, many tenants. Each request carries a platform
 // signed {tenant, subject, epoch, exp}; the worker routes it to that tenant's
 // cell (its own SQLite file + Executor app), opening the cell on first use and
-// closing it after it has been idle. Mounting and leasing the disk under
+// closing it after it has been idle, or when the platform asks for the cell
+// back (`CELL_RELEASE_PATH`). Mounting and leasing the disk under
 // `cellsDir/<tenant>` (and writing its `CELL_MARKER`) is the platform's job; the worker only refuses epochs
 // older than the one the cell has already served.
 // ---------------------------------------------------------------------------
@@ -57,7 +58,18 @@ interface Cell {
   readonly app: Promise<CellApp>;
   inFlight: number;
   lastUsed: number;
+  /** Run once the cell has no request in flight. */
+  readonly whenIdle: Array<() => void>;
 }
+
+/**
+ * `POST` with a tenant-level token (empty `subject`): the platform takes the
+ * cell back. The worker records the token's epoch, which fences every older
+ * token, refuses new requests for the cell, lets the ones in flight finish,
+ * closes the cell and gives its claim back. `200` once the worker holds
+ * nothing for the tenant, which is also the answer when it never did.
+ */
+export const CELL_RELEASE_PATH = "/api/cell/release";
 
 const TENANT_ID = /^[A-Za-z0-9_-]{1,128}$/;
 
@@ -75,7 +87,8 @@ export const makeSharedWorker = (options: SharedWorkerOptions): SharedWorker => 
   const idleMs = options.idleMs ?? 10 * 60_000;
   const cells = new Map<string, Cell>();
   const held = new Map<string, Promise<boolean>>();
-  const closing = new Set<Promise<void>>();
+  const closing = new Map<string, Promise<void>>();
+  const releasing = new Map<string, Promise<boolean>>();
 
   const claim = (tenant: string): Promise<boolean> => {
     const claimCell = options.claimCell;
@@ -119,7 +132,7 @@ export const makeSharedWorker = (options: SharedWorkerOptions): SharedWorker => 
       built.then(undefined, () => db.close());
       return built;
     });
-    const cell: Cell = { app, inFlight: 0, lastUsed: Date.now() };
+    const cell: Cell = { app, inFlight: 0, lastUsed: Date.now(), whenIdle: [] };
     cells.set(tenant, cell);
     app.then(
       () => undefined,
@@ -140,8 +153,55 @@ export const makeSharedWorker = (options: SharedWorkerOptions): SharedWorker => 
       .then(async () => {
         if (!cells.has(tenant)) await unclaim(tenant);
       });
-    closing.add(closed);
-    await closed.finally(() => closing.delete(closed));
+    const settled = closed.finally(() => {
+      if (closing.get(tenant) === settled) closing.delete(tenant);
+    });
+    closing.set(tenant, settled);
+    await settled;
+  };
+
+  const idle = (cell: Cell) =>
+    cell.inFlight === 0
+      ? Promise.resolve()
+      : new Promise<void>((resolve) => cell.whenIdle.push(resolve));
+
+  /** `false` when the claim could not be given back; the caller retries. */
+  const handBack = (tenant: string): Promise<boolean> => {
+    const running = releasing.get(tenant);
+    if (running) return running;
+    const released = (async () => {
+      const cell = cells.get(tenant);
+      if (cell) {
+        await idle(cell);
+        // A cell that failed to open has already dropped itself and its claim.
+        await cell.app.then(
+          () => close(tenant, cell),
+          () => undefined,
+        );
+      } else {
+        // A claim whose release failed earlier is still held with no cell open.
+        await unclaim(tenant);
+      }
+      return !held.has(tenant);
+    })().finally(() => releasing.delete(tenant));
+    releasing.set(tenant, released);
+    return released;
+  };
+
+  const releaseCell = async (claims: DispatchClaims): Promise<Response> => {
+    if (claims.subject) return text(403, "only the tenant releases its cell");
+    const tenant = claims.tenant;
+    // A release or an idle close already under way decides what is still held.
+    await Promise.allSettled([releasing.get(tenant), closing.get(tenant)]);
+    // Nothing held: the directory is not this worker's to read or write.
+    if (!(await (held.get(tenant) ?? Promise.resolve(cells.has(tenant)))))
+      return text(200, "released");
+    if (!admitEpoch(join(options.cellsDir, tenant), claims.epoch)) {
+      return text(409, "stale route epoch");
+    }
+    return (await handBack(tenant))
+      ? text(200, "released")
+      : text(503, "cell could not be released");
   };
 
   const handler = async (request: Request): Promise<Response> => {
@@ -153,13 +213,25 @@ export const makeSharedWorker = (options: SharedWorkerOptions): SharedWorker => 
     const claims = token ? verifyDispatchToken(token, options.publicKey) : null;
     if (!token || !claims) return text(401, "unauthorized");
     if (!TENANT_ID.test(claims.tenant)) return text(400, "invalid tenant");
+    if (new URL(request.url).pathname === CELL_RELEASE_PATH) {
+      return request.method === "POST" ? releaseCell(claims) : text(405, "method not allowed");
+    }
+    if (releasing.has(claims.tenant)) return text(503, "cell is being released");
     const cellDir = join(options.cellsDir, claims.tenant);
     if (!existsSync(join(cellDir, CELL_MARKER))) {
       if (!options.createCells) return text(503, "cell not mounted");
       mkdirSync(cellDir, { recursive: true });
       writeFileSync(join(cellDir, CELL_MARKER), "");
     }
-    if (!(await claim(claims.tenant))) return text(503, "cell held by another worker");
+    const claimed = claim(claims.tenant);
+    if (!(await claimed)) return text(503, "cell held by another worker");
+    // The claim can be given back while this request waited for it.
+    if (
+      releasing.has(claims.tenant) ||
+      (options.claimCell && held.get(claims.tenant) !== claimed)
+    ) {
+      return text(503, "cell is being released");
+    }
     if (!admitEpoch(cellDir, claims.epoch)) {
       if (!cells.has(claims.tenant)) await unclaim(claims.tenant);
       return text(409, "stale route epoch");
@@ -170,6 +242,7 @@ export const makeSharedWorker = (options: SharedWorkerOptions): SharedWorker => 
     return withCallerToken(token, async () => (await cell.app).handler(request)).finally(() => {
       cell.inFlight -= 1;
       cell.lastUsed = Date.now();
+      if (cell.inFlight === 0) for (const resolve of cell.whenIdle.splice(0)) resolve();
     });
   };
 
@@ -198,7 +271,7 @@ export const makeSharedWorker = (options: SharedWorkerOptions): SharedWorker => 
       await Promise.all([...cells].map(async ([, cell]) => (await cell.app).dispose()));
       cells.clear();
       // A cell closing on its own still has its database open; give its claim back after.
-      await Promise.allSettled([...closing]);
+      await Promise.allSettled([...closing.values()]);
       await Promise.all([...held.keys()].map(unclaim));
     },
   };
