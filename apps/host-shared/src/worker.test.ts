@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -409,5 +409,120 @@ describe("shared worker cell release call", () => {
     await Promise.all([closed, answered]);
     expect(events).toEqual(["release", "answered 200"]);
     await target.dispose();
+  });
+});
+
+describe("shared worker takeover", () => {
+  it("takes a cell over only for an epoch newer than the one the cell has served", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "shared-worker-takeover-"));
+    const events: string[] = [];
+    const options = {
+      cellsDir: dir,
+      publicKey,
+      credentialsUrl: store.url,
+      webBaseUrl: "http://localhost",
+      createCells: true,
+      claimCell: async () => {
+        events.push("claim");
+        return true;
+      },
+      takeOverCell: async () => {
+        events.push("take over");
+        return true;
+      },
+      releaseCell: async () => true,
+    };
+    const get = (worker: SharedWorker, epoch: number) =>
+      worker.handler(
+        new Request("http://localhost/api/connections", {
+          headers: {
+            authorization: `Bearer ${mint({ tenant: "agent-moved", subject: "", epoch })}`,
+          },
+        }),
+      );
+
+    // The route arrives at epoch 3; a later bump while this worker holds the cell claims nothing.
+    const first = makeSharedWorker(options);
+    expect((await get(first, 3)).status).toBe(200);
+    expect((await get(first, 4)).status).toBe(200);
+    await first.dispose();
+    expect(events).toEqual(["take over"]);
+
+    // A replacement worker on the same route waits for the release instead of forcing it.
+    const replacement = makeSharedWorker(options);
+    expect((await get(replacement, 4)).status).toBe(200);
+    await replacement.release("agent-moved");
+    // A stale route is refused without a takeover; the moved route takes the cell over.
+    expect((await get(replacement, 3)).status).toBe(409);
+    expect((await get(replacement, 5)).status).toBe(200);
+    await replacement.dispose();
+    expect(events).toEqual(["take over", "claim", "claim", "take over"]);
+  });
+
+  it("refuses a moved cell it could not take over and falls back to a plain claim without a takeover hook", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "shared-worker-takeover-refused-"));
+    const events: string[] = [];
+    const base = {
+      cellsDir: dir,
+      publicKey,
+      credentialsUrl: store.url,
+      webBaseUrl: "http://localhost",
+      createCells: true,
+      claimCell: async () => {
+        events.push("claim");
+        return true;
+      },
+    };
+    const get = (worker: SharedWorker) =>
+      worker.handler(
+        new Request("http://localhost/api/connections", {
+          headers: {
+            authorization: `Bearer ${mint({ tenant: "agent-kept", subject: "", epoch: 2 })}`,
+          },
+        }),
+      );
+
+    const refused = makeSharedWorker({ ...base, takeOverCell: async () => false });
+    expect((await get(refused)).status).toBe(503);
+    expect(refused.openCells()).toBe(0);
+    await refused.dispose();
+
+    const plain = makeSharedWorker(base);
+    expect((await get(plain)).status).toBe(200);
+    await plain.dispose();
+    expect(events).toEqual(["claim"]);
+  });
+
+  it("does not take over a cell whose recorded epoch cannot be read", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "shared-worker-takeover-unreadable-"));
+    mkdirSync(join(dir, "agent-unreadable", "epoch"), { recursive: true });
+    mkdirSync(join(dir, "agent-garbled"));
+    writeFileSync(join(dir, "agent-garbled", "epoch"), "not a number");
+    const events: string[] = [];
+    const cautious = makeSharedWorker({
+      cellsDir: dir,
+      publicKey,
+      credentialsUrl: store.url,
+      webBaseUrl: "http://localhost",
+      createCells: true,
+      claimCell: async () => {
+        events.push("claim");
+        return false;
+      },
+      takeOverCell: async () => {
+        events.push("take over");
+        return true;
+      },
+    });
+    for (const tenant of ["agent-unreadable", "agent-garbled"]) {
+      const response = await cautious.handler(
+        new Request("http://localhost/api/connections", {
+          headers: { authorization: `Bearer ${mint({ tenant, subject: "", epoch: 9 })}` },
+        }),
+      );
+      expect(response.status).toBe(503);
+    }
+    await cautious.dispose();
+    expect(events).toEqual(["claim", "claim"]);
   });
 });

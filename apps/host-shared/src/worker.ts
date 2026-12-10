@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { makeCellApp, type CellApp } from "./cell-app";
 import { openCellDb } from "./cell-db";
 import { withCallerToken } from "./caller-token";
-import { admitEpoch } from "./epoch";
+import { admitEpoch, isNewerEpoch } from "./epoch";
 import { bearerToken, verifyDispatchToken, type DispatchClaims } from "./token";
 
 // ---------------------------------------------------------------------------
@@ -44,6 +44,13 @@ export interface SharedWorkerOptions {
    * shared-disk delegation). `false` means another worker holds it: 503.
    */
   readonly claimCell?: (cellDir: string) => Promise<boolean>;
+  /**
+   * Take a cell whose route the platform moved here: the request's epoch is
+   * newer than any the cell has served, so the worker that served it may be
+   * gone without releasing it. Used instead of `claimCell` for that claim;
+   * unset, the worker only ever waits for a release.
+   */
+  readonly takeOverCell?: (cellDir: string) => Promise<boolean>;
   /**
    * Give the access taken by `claimCell` back once the cell is closed. `false`
    * keeps the claim, so a later close or shutdown tries again.
@@ -101,11 +108,11 @@ export const makeSharedWorker = (options: SharedWorkerOptions): SharedWorker => 
   const closing = new Map<string, Promise<void>>();
   const releasing = new Map<string, Promise<boolean>>();
 
-  const claim = (tenant: string): Promise<boolean> => {
-    const claimCell = options.claimCell;
-    if (!claimCell) return Promise.resolve(true);
+  const claim = (tenant: string, moved: boolean): Promise<boolean> => {
     const existing = held.get(tenant);
     if (existing) return existing;
+    const claimCell = (moved ? options.takeOverCell : undefined) ?? options.claimCell;
+    if (!claimCell) return Promise.resolve(true);
     const claimed = claimCell(join(options.cellsDir, tenant));
     held.set(tenant, claimed);
     claimed.then((ok) => {
@@ -236,7 +243,10 @@ export const makeSharedWorker = (options: SharedWorkerOptions): SharedWorker => 
       mkdirSync(cellDir, { recursive: true });
       writeFileSync(join(cellDir, CELL_MARKER), "");
     }
-    const claimed = claim(claims.tenant);
+    // Only a route the platform moved carries an epoch the cell has not served;
+    // a replacement worker on the same route sees the epoch it already has and waits.
+    const moved = isNewerEpoch(cellDir, claims.epoch);
+    const claimed = claim(claims.tenant, moved);
     if (!(await claimed)) return text(503, "cell held by another worker");
     // The claim can be given back while this request waited for it.
     if (

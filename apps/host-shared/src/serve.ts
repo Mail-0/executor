@@ -25,6 +25,7 @@ const hook = (name: string) => {
   };
 };
 const claimHook = hook("EXECUTOR_CELL_CLAIM_COMMAND");
+const takeOverHook = hook("EXECUTOR_CELL_TAKEOVER_COMMAND");
 const releaseHook = hook("EXECUTOR_CELL_RELEASE_COMMAND");
 
 // Optional overrides of the `/mcp` session reclaim: EXECUTOR_SESSION_IDLE_MS
@@ -42,6 +43,7 @@ const worker = makeSharedWorker({
   sessionIdleMs: positive("EXECUTOR_SESSION_IDLE_MS"),
   maxSessionsPerCell: positive("EXECUTOR_CELL_MAX_SESSIONS"),
   claimCell: claimHook,
+  takeOverCell: takeOverHook,
   releaseCell: releaseHook,
 });
 
