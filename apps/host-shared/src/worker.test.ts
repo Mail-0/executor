@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -372,5 +372,38 @@ describe("shared worker takeover", () => {
     expect((await get(plain)).status).toBe(200);
     await plain.dispose();
     expect(events).toEqual(["claim"]);
+  });
+
+  it("does not take over a cell whose recorded epoch cannot be read", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "shared-worker-takeover-unreadable-"));
+    mkdirSync(join(dir, "agent-unreadable", "epoch"), { recursive: true });
+    mkdirSync(join(dir, "agent-garbled"));
+    writeFileSync(join(dir, "agent-garbled", "epoch"), "not a number");
+    const events: string[] = [];
+    const cautious = makeSharedWorker({
+      cellsDir: dir,
+      publicKey,
+      credentialsUrl: store.url,
+      webBaseUrl: "http://localhost",
+      createCells: true,
+      claimCell: async () => {
+        events.push("claim");
+        return false;
+      },
+      takeOverCell: async () => {
+        events.push("take over");
+        return true;
+      },
+    });
+    for (const tenant of ["agent-unreadable", "agent-garbled"]) {
+      const response = await cautious.handler(
+        new Request("http://localhost/api/connections", {
+          headers: { authorization: `Bearer ${mint({ tenant, subject: "", epoch: 9 })}` },
+        }),
+      );
+      expect(response.status).toBe(503);
+    }
+    await cautious.dispose();
+    expect(events).toEqual(["claim", "claim"]);
   });
 });

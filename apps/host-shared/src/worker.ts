@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { makeCellApp, type CellApp } from "./cell-app";
 import { openCellDb } from "./cell-db";
 import { withCallerToken } from "./caller-token";
-import { admitEpoch, recordedEpoch } from "./epoch";
+import { admitEpoch, isNewerEpoch } from "./epoch";
 import { bearerToken, verifyDispatchToken } from "./token";
 
 // ---------------------------------------------------------------------------
@@ -168,7 +168,7 @@ export const makeSharedWorker = (options: SharedWorkerOptions): SharedWorker => 
     }
     // Only a route the platform moved carries an epoch the cell has not served;
     // a replacement worker on the same route sees the epoch it already has and waits.
-    const moved = claims.epoch > recordedEpoch(cellDir);
+    const moved = isNewerEpoch(cellDir, claims.epoch);
     if (!(await claim(claims.tenant, moved))) return text(503, "cell held by another worker");
     if (!admitEpoch(cellDir, claims.epoch)) {
       if (!cells.has(claims.tenant)) await unclaim(claims.tenant);
