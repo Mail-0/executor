@@ -1,4 +1,5 @@
 export {
+  CELL_CREATE_PATH,
   CELL_MARKER,
   makeSharedWorker,
   type SharedWorker,

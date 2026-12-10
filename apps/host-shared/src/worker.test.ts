@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "@effect/vitest";
 
 import { makeSigner, startCredentialStore } from "./test-support";
-import { makeSharedWorker, type SharedWorker } from "./worker";
+import { CELL_CREATE_PATH, CELL_MARKER, makeSharedWorker, type SharedWorker } from "./worker";
 
 const TINY_SPEC = JSON.stringify({
   openapi: "3.0.0",
@@ -290,5 +290,95 @@ describe("shared worker failed release", () => {
     await flaky.release("agent-r");
     await flaky.dispose();
     expect(releases).toEqual([false, true]);
+  });
+});
+
+describe("shared worker cell creation", () => {
+  const create = (target: SharedWorker, tenant: string, subject = "", method = "POST") =>
+    target.handler(
+      new Request(`http://localhost${CELL_CREATE_PATH}`, {
+        method,
+        headers: { authorization: `Bearer ${mint({ tenant, subject, epoch: 1 })}` },
+      }),
+    );
+
+  it("creates an empty cell for the tenant, hands the claim back, and then serves it", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "shared-worker-create-"));
+    const events: string[] = [];
+    const claimable = new Set(["agent-new"]);
+    const creating = makeSharedWorker({
+      cellsDir: dir,
+      publicKey,
+      credentialsUrl: store.url,
+      webBaseUrl: "http://localhost",
+      claimCell: async (cellDir) => {
+        events.push(`claim ${cellDir.slice(dir.length + 1)}`);
+        return claimable.has(cellDir.slice(dir.length + 1));
+      },
+      releaseCell: async (cellDir) => {
+        events.push(`release ${cellDir.slice(dir.length + 1)}`);
+        return true;
+      },
+    });
+    const get = (tenant: string) =>
+      creating.handler(
+        new Request("http://localhost/api/connections", {
+          headers: { authorization: `Bearer ${mint({ tenant, subject: "", epoch: 1 })}` },
+        }),
+      );
+
+    expect((await get("agent-new")).status).toBe(503);
+    expect((await create(creating, "agent-new", "user:alice")).status).toBe(403);
+    expect((await create(creating, "agent-new", "", "GET")).status).toBe(405);
+    expect(existsSync(join(dir, "agent-new", CELL_MARKER))).toBe(false);
+
+    expect((await create(creating, "agent-new")).status).toBe(200);
+    expect(existsSync(join(dir, "agent-new", CELL_MARKER))).toBe(true);
+    expect(existsSync(join(dir, "agent-new", "data.db"))).toBe(false);
+    expect(creating.openCells()).toBe(0);
+    expect(events).toEqual(["claim agent-new", "release agent-new"]);
+
+    // Asking again changes nothing and claims nothing.
+    expect((await create(creating, "agent-new")).status).toBe(200);
+    expect(events).toEqual(["claim agent-new", "release agent-new"]);
+
+    expect((await get("agent-new")).status).toBe(200);
+    // A cell another worker holds is not this worker's to mark.
+    expect((await create(creating, "agent-held")).status).toBe(503);
+    expect(existsSync(join(dir, "agent-held", CELL_MARKER))).toBe(false);
+    await creating.dispose();
+  });
+
+  it("creates nothing when it cannot prove the disk is mounted", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "shared-worker-create-strict-"));
+    const strict = makeSharedWorker({
+      cellsDir: dir,
+      publicKey,
+      credentialsUrl: store.url,
+      webBaseUrl: "http://localhost",
+    });
+    expect((await create(strict, "agent-new")).status).toBe(503);
+    expect(existsSync(join(dir, "agent-new"))).toBe(false);
+    const unsigned = await strict.handler(
+      new Request(`http://localhost${CELL_CREATE_PATH}`, { method: "POST" }),
+    );
+    expect(unsigned.status).toBe(401);
+    await strict.dispose();
+  });
+
+  it("answers 503 when the new cell could not be handed back", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "shared-worker-create-release-"));
+    let releases = 0;
+    const flaky = makeSharedWorker({
+      cellsDir: dir,
+      publicKey,
+      credentialsUrl: store.url,
+      webBaseUrl: "http://localhost",
+      claimCell: async () => true,
+      releaseCell: async () => ++releases > 1,
+    });
+    expect((await create(flaky, "agent-new")).status).toBe(503);
+    await flaky.dispose();
+    expect(releases).toBe(2);
   });
 });
