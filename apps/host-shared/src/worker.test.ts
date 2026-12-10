@@ -625,6 +625,12 @@ describe("shared worker takeover", () => {
     rmSync(blocker, { recursive: true });
     expect((await get()).status).toBe(200);
     expect(events).toEqual(["claim", "claim"]);
+
+    // An unmount leaves a writable directory without the disk's marker.
+    rmSync(join(dir, "agent-open", CELL_MARKER));
+    await target.sweep();
+    expect(target.openCells()).toBe(0);
+    expect(lost).toEqual([join(dir, "agent-open"), join(dir, "agent-open")]);
     await target.dispose();
   });
 
