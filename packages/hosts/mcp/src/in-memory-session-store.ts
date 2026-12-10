@@ -53,9 +53,10 @@ import type { BrowserApprovalStore } from "./tool-server";
 //
 // Reclaim: a client ends its session with an owner-authenticated DELETE. A host
 // that cannot rely on that (many tenants, clients that vanish) sets `idleMs` and
-// `maxSessions`: `sweep()` closes sessions unused for `idleMs`, and a create at
-// the cap closes the least recently used idle session first, or is refused with
-// 503 when every session has a request in flight.
+// `maxSessions`: `sweep()` closes sessions unused for `idleMs`, and a session
+// opened at the cap closes the least recently used idle session, and a create is
+// refused with 503 when every session has a request in flight. A request that
+// does not open a session closes nothing.
 // ---------------------------------------------------------------------------
 
 /** Engine construction failed for a principal. The store surfaces it as a 500. */
@@ -248,6 +249,7 @@ export const makeInMemoryMcpSessionStore = (
           if (!use) return;
           use.inFlight -= 1;
           use.lastUsed = Date.now();
+          trim();
         }),
       ),
     );
@@ -255,20 +257,38 @@ export const makeInMemoryMcpSessionStore = (
 
   const closeSession = (id: string) => dispose(id, { transport: true, server: true });
 
-  /** Make room for one more session; false when the store is full of busy sessions. */
-  const admit = async (): Promise<boolean> => {
+  /** Close least recently used idle sessions until the store is back within `maxSessions`. */
+  const trim = (): void => {
     const max = options.maxSessions;
-    if (max === undefined || uses.size + opening < max) return true;
-    let oldest: string | null = null;
-    let oldestUsed = Infinity;
-    for (const [id, use] of uses) {
-      if (use.inFlight > 0 || use.lastUsed >= oldestUsed) continue;
-      oldest = id;
-      oldestUsed = use.lastUsed;
+    if (max === undefined) return;
+    while (uses.size > max) {
+      let oldest: string | null = null;
+      let oldestUsed = Infinity;
+      for (const [id, use] of uses) {
+        if (use.inFlight > 0 || use.lastUsed >= oldestUsed) continue;
+        oldest = id;
+        oldestUsed = use.lastUsed;
+      }
+      if (oldest === null) return;
+      // The session leaves the maps before `closeSession` first awaits.
+      void closeSession(oldest);
     }
-    if (oldest === null) return false;
-    await closeSession(oldest);
-    return uses.size + opening < max;
+  };
+
+  /**
+   * Hold a slot for a create, synchronously with the check. Refused only when
+   * busy sessions and other creates already fill the store: an idle session is
+   * closed to make room, but not before this create has opened its own.
+   */
+  const reserve = (): boolean => {
+    const max = options.maxSessions;
+    if (max !== undefined) {
+      let busy = 0;
+      for (const use of uses.values()) if (use.inFlight > 0) busy += 1;
+      if (busy + opening >= max) return false;
+    }
+    opening += 1;
+    return true;
   };
 
   /**
@@ -329,8 +349,11 @@ export const makeInMemoryMcpSessionStore = (
               servers.set(sid, mcpServer);
               owners.set(sid, { principal, resource });
               engines.set(sid, engine);
-              uses.set(sid, { inFlight: 0, lastUsed: Date.now() });
+              // Counted as in use until this create's response is out, so the
+              // trim below cannot pick the session it is making room for.
+              uses.set(sid, { inFlight: 1, lastUsed: Date.now() });
               counted();
+              trim();
             },
             onsessionclosed: (sid) => void dispose(sid, { server: true }),
           });
@@ -352,18 +375,26 @@ export const makeInMemoryMcpSessionStore = (
         Effect.succeed(jsonRpcError(500, -32603, "Internal server error")),
       ),
     );
-    return Effect.promise(admit).pipe(
-      Effect.flatMap((admitted) => {
-        if (!admitted) {
-          return Effect.succeed<McpDispatchResult>(
-            jsonRpcError(503, -32000, "Too many MCP sessions in use"),
-          );
-        }
-        opening += 1;
-        holdsSlot = true;
-        return open.pipe(Effect.ensuring(Effect.sync(counted)));
-      }),
-    );
+    return Effect.suspend(() => {
+      if (!reserve()) {
+        return Effect.succeed<McpDispatchResult>(
+          jsonRpcError(503, -32000, "Too many MCP sessions in use"),
+        );
+      }
+      holdsSlot = true;
+      return open.pipe(
+        Effect.ensuring(
+          Effect.sync(() => {
+            counted();
+            const use = createdSessionId === null ? undefined : uses.get(createdSessionId);
+            if (!use) return;
+            use.inFlight -= 1;
+            use.lastUsed = Date.now();
+            trim();
+          }),
+        ),
+      );
+    });
   };
 
   const store: McpSessionStore["Service"] = {

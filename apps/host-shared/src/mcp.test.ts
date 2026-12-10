@@ -190,6 +190,22 @@ describe("shared worker /mcp", () => {
       const second = await connect(() => alice);
       await pause(5);
       expect((await callSession(first.transport.sessionId ?? "", alice)).status).toBe(200);
+      // A request that opens no session, here from another subject, closes nothing.
+      const rejected = await worker.handler(
+        new Request("http://localhost/mcp", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            accept: "application/json, text/event-stream",
+            authorization: `Bearer ${mint({ tenant: "agent-c", subject: "user:bob" })}`,
+          },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+        }),
+      );
+      expect(rejected.status).toBe(400);
+      expect(await scoped.openSessions()).toBe(2);
+      expect((await callSession(first.transport.sessionId ?? "", alice)).status).toBe(200);
+
       const third = await connect(() => alice);
 
       expect(await scoped.openSessions()).toBe(2);
@@ -197,9 +213,13 @@ describe("shared worker /mcp", () => {
       expect((await callSession(first.transport.sessionId ?? "", alice)).status).toBe(200);
       expect((await callSession(third.transport.sessionId ?? "", alice)).status).toBe(200);
 
+      // Creates racing for the last slots still leave the cell at its cap.
+      await Promise.all([connect(() => alice), connect(() => alice)]);
+      expect(await scoped.openSessions()).toBe(2);
+
       // Another tenant's sessions do not count against this cell.
       await connect(() => ({ tenant: "agent-o", subject: "" }));
-      expect((await callSession(first.transport.sessionId ?? "", alice)).status).toBe(200);
+      expect(await scoped.openSessions()).toBe(3);
     });
   });
 });
