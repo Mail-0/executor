@@ -13,6 +13,7 @@ import {
   type SealedBundleError,
   type SealedBundleOptions,
 } from "./sealed-bundle";
+import { WEB_ENCODING_GLOBALS_SOURCE } from "./web-encoding-globals";
 import {
   getQuickJS,
   type QuickJSContext,
@@ -468,6 +469,14 @@ const evaluateInQuickJs = async (
       );
       context.setProp(context.global, "__executor_invokeTool", toolBridge);
       toolBridge.dispose();
+
+      const globals = context.evalCode(WEB_ENCODING_GLOBALS_SOURCE, "executor-web-globals.js");
+      if (globals.error) {
+        const error = context.dump(globals.error);
+        globals.error.dispose();
+        return { result: null, error: toErrorMessage(error), logs } satisfies ExecuteResult;
+      }
+      globals.value.dispose();
 
       const evaluated = context.evalCode(buildExecutionSource(code), EXECUTION_FILENAME);
       if (evaluated.error) {
