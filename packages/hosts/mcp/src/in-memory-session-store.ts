@@ -388,9 +388,11 @@ export const makeInMemoryMcpSessionStore = (
             counted();
             const use = createdSessionId === null ? undefined : uses.get(createdSessionId);
             if (!use) return;
+            // No trim here: if every older session turned busy meanwhile, the
+            // one just opened would be the only idle one. The next request to
+            // finish trims, by which time this session is the most recent.
             use.inFlight -= 1;
             use.lastUsed = Date.now();
-            trim();
           }),
         ),
       );
