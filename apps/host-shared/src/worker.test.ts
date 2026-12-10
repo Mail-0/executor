@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "@effect/vitest";
 
 import { makeSigner, startCredentialStore } from "./test-support";
-import { makeSharedWorker, type SharedWorker } from "./worker";
+import { CELL_RELEASE_PATH, makeSharedWorker, type SharedWorker } from "./worker";
 
 const TINY_SPEC = JSON.stringify({
   openapi: "3.0.0",
@@ -290,6 +290,125 @@ describe("shared worker failed release", () => {
     await flaky.release("agent-r");
     await flaky.dispose();
     expect(releases).toEqual([false, true]);
+  });
+});
+
+describe("shared worker cell release call", () => {
+  const setup = (releaseOk: () => boolean = () => true) => {
+    const dir = mkdtempSync(join(tmpdir(), "shared-worker-handback-"));
+    const events: string[] = [];
+    const target = makeSharedWorker({
+      cellsDir: dir,
+      publicKey,
+      credentialsUrl: store.url,
+      webBaseUrl: "http://localhost",
+      createCells: true,
+      claimCell: async () => {
+        events.push("claim");
+        return true;
+      },
+      releaseCell: async () => {
+        events.push("release");
+        return releaseOk();
+      },
+    });
+    const send = (path: string, claims: { subject?: string; epoch?: number }, method = "GET") =>
+      target.handler(
+        new Request(`http://localhost${path}`, {
+          method,
+          headers: {
+            authorization: `Bearer ${mint({ tenant: "agent-h", subject: "", ...claims })}`,
+          },
+        }),
+      );
+    return {
+      target,
+      events,
+      get: (epoch: number) => send("/api/connections", { epoch }),
+      release: (epoch: number, subject = "") => send(CELL_RELEASE_PATH, { epoch, subject }, "POST"),
+      send,
+    };
+  };
+
+  it("closes the cell, gives its claim back and fences the epoch it served", async () => {
+    const { target, events, get, release } = setup();
+    expect((await get(1)).status).toBe(200);
+    expect((await release(2)).status).toBe(200);
+    expect(target.openCells()).toBe(0);
+    expect(events).toEqual(["claim", "release"]);
+
+    expect((await get(1)).status).toBe(409);
+    expect((await get(2)).status).toBe(200);
+    await target.dispose();
+  });
+
+  it("answers without claiming a cell it does not hold", async () => {
+    const { target, events, release } = setup();
+    expect((await release(1)).status).toBe(200);
+    expect(events).toEqual([]);
+    await target.dispose();
+  });
+
+  it("refuses a stale epoch, a user's token and other methods, and keeps serving", async () => {
+    const { target, events, get, release, send } = setup();
+    expect((await get(5)).status).toBe(200);
+    expect((await release(4)).status).toBe(409);
+    expect((await release(6, "user:alice")).status).toBe(403);
+    expect((await send(CELL_RELEASE_PATH, { epoch: 6 })).status).toBe(405);
+    expect(target.openCells()).toBe(1);
+    expect(events).toEqual(["claim"]);
+    expect((await get(5)).status).toBe(200);
+    await target.dispose();
+  });
+
+  it("reports a claim it could not give back and gives it back on the next call", async () => {
+    let ok = false;
+    const { target, events, get, release } = setup(() => ok);
+    expect((await get(1)).status).toBe(200);
+    expect((await release(2)).status).toBe(503);
+    ok = true;
+    expect((await release(2)).status).toBe(200);
+    expect(events).toEqual(["claim", "release", "release"]);
+    await target.dispose();
+    expect(events).toEqual(["claim", "release", "release"]);
+  });
+
+  it("waits for an idle close under way before answering", async () => {
+    let finish = (_ok: boolean) => {};
+    const dir = mkdtempSync(join(tmpdir(), "shared-worker-closing-"));
+    const events: string[] = [];
+    const target = makeSharedWorker({
+      cellsDir: dir,
+      publicKey,
+      credentialsUrl: store.url,
+      webBaseUrl: "http://localhost",
+      createCells: true,
+      claimCell: async () => true,
+      releaseCell: () => {
+        events.push("release");
+        return new Promise<boolean>((resolve) => {
+          finish = resolve;
+        });
+      },
+    });
+    const send = (path: string, method: string) =>
+      target.handler(
+        new Request(`http://localhost${path}`, {
+          method,
+          headers: { authorization: `Bearer ${mint({ tenant: "agent-i", subject: "" })}` },
+        }),
+      );
+    expect((await send("/api/connections", "GET")).status).toBe(200);
+    const closed = target.release("agent-i");
+    const answered = send(CELL_RELEASE_PATH, "POST").then((response) => {
+      events.push(`answered ${response.status}`);
+    });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(events).toEqual(["release"]);
+    finish(true);
+    await Promise.all([closed, answered]);
+    expect(events).toEqual(["release", "answered 200"]);
+    await target.dispose();
   });
 });
 
