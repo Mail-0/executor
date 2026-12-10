@@ -25,14 +25,25 @@ const hook = (name: string) => {
   };
 };
 const claimHook = hook("EXECUTOR_CELL_CLAIM_COMMAND");
+const takeOverHook = hook("EXECUTOR_CELL_TAKEOVER_COMMAND");
 const releaseHook = hook("EXECUTOR_CELL_RELEASE_COMMAND");
+
+// Optional overrides of the `/mcp` session reclaim: EXECUTOR_SESSION_IDLE_MS
+// (default 30 minutes) and EXECUTOR_CELL_MAX_SESSIONS (default 256).
+const positive = (name: string): number | undefined => {
+  const value = Number(process.env[name]);
+  return Number.isFinite(value) && value > 0 ? value : undefined;
+};
 
 const worker = makeSharedWorker({
   cellsDir: required("EXECUTOR_CELLS_DIR"),
   publicKey: createPublicKey(required("EXECUTOR_PLATFORM_PUBLIC_KEY")),
   credentialsUrl: required("EXECUTOR_CREDENTIALS_URL"),
   webBaseUrl: required("EXECUTOR_WEB_BASE_URL"),
+  sessionIdleMs: positive("EXECUTOR_SESSION_IDLE_MS"),
+  maxSessionsPerCell: positive("EXECUTOR_CELL_MAX_SESSIONS"),
   claimCell: claimHook,
+  takeOverCell: takeOverHook,
   releaseCell: releaseHook,
 });
 

@@ -1,18 +1,29 @@
-import { existsSync, mkdirSync, mkdtempSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { afterAll, beforeAll, describe, expect, it } from "@effect/vitest";
 
 import { makeSigner, startCredentialStore } from "./test-support";
-import { CELL_CREATE_PATH, CELL_MARKER, makeSharedWorker, type SharedWorker } from "./worker";
+import {
+  CELL_CREATE_PATH,
+  CELL_MARKER,
+  CELL_RELEASE_PATH,
+  makeSharedWorker,
+  type SharedWorker,
+} from "./worker";
 
 const TINY_SPEC = JSON.stringify({
   openapi: "3.0.0",
   info: { title: "Tiny", version: "1.0.0" },
   servers: [{ url: "https://api.example.com" }],
   paths: {
-    "/get": { get: { operationId: "httpGet", responses: { "200": { description: "ok" } } } },
+    "/get": {
+      get: {
+        operationId: "httpGet",
+        responses: { "200": { description: "ok" } },
+      },
+    },
   },
 });
 
@@ -42,7 +53,10 @@ const call = (token: string, path: string, body?: unknown) =>
   worker.handler(
     new Request(`http://localhost${path}`, {
       method: body === undefined ? "GET" : "POST",
-      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      headers: {
+        authorization: `Bearer ${token}`,
+        "content-type": "application/json",
+      },
       body: body === undefined ? undefined : JSON.stringify(body),
     }),
   );
@@ -110,7 +124,9 @@ describe("shared worker", () => {
     });
     const response = await strict.handler(
       new Request("http://localhost/api/connections", {
-        headers: { authorization: `Bearer ${mint({ tenant: "agent-unmounted", subject: "" })}` },
+        headers: {
+          authorization: `Bearer ${mint({ tenant: "agent-unmounted", subject: "" })}`,
+        },
       }),
     );
     expect(response.status).toBe(503);
@@ -120,7 +136,9 @@ describe("shared worker", () => {
     mkdirSync(join(cellsDir, "agent-unmounted"));
     const leftover = await strict.handler(
       new Request("http://localhost/api/connections", {
-        headers: { authorization: `Bearer ${mint({ tenant: "agent-unmounted", subject: "" })}` },
+        headers: {
+          authorization: `Bearer ${mint({ tenant: "agent-unmounted", subject: "" })}`,
+        },
       }),
     );
     expect(leftover.status).toBe(503);
@@ -176,7 +194,9 @@ describe("shared worker", () => {
     const call = () =>
       misconfigured.handler(
         new Request("http://localhost/api/connections", {
-          headers: { authorization: `Bearer ${mint({ tenant: "agent-broken", subject: "" })}` },
+          headers: {
+            authorization: `Bearer ${mint({ tenant: "agent-broken", subject: "" })}`,
+          },
         }),
       );
     await expect(call()).rejects.toThrow();
@@ -247,7 +267,9 @@ describe("shared worker claim release", () => {
     const get = (target: SharedWorker, epoch: number) =>
       target.handler(
         new Request("http://localhost/api/connections", {
-          headers: { authorization: `Bearer ${mint({ tenant: "agent-s", subject: "", epoch })}` },
+          headers: {
+            authorization: `Bearer ${mint({ tenant: "agent-s", subject: "", epoch })}`,
+          },
         }),
       );
 
@@ -283,7 +305,9 @@ describe("shared worker failed release", () => {
     });
     const response = await flaky.handler(
       new Request("http://localhost/api/connections", {
-        headers: { authorization: `Bearer ${mint({ tenant: "agent-r", subject: "" })}` },
+        headers: {
+          authorization: `Bearer ${mint({ tenant: "agent-r", subject: "" })}`,
+        },
       }),
     );
     expect(response.status).toBe(200);
@@ -293,12 +317,255 @@ describe("shared worker failed release", () => {
   });
 });
 
+describe("shared worker cell release call", () => {
+  const setup = (releaseOk: () => boolean = () => true) => {
+    const dir = mkdtempSync(join(tmpdir(), "shared-worker-handback-"));
+    const events: string[] = [];
+    const target = makeSharedWorker({
+      cellsDir: dir,
+      publicKey,
+      credentialsUrl: store.url,
+      webBaseUrl: "http://localhost",
+      createCells: true,
+      claimCell: async () => {
+        events.push("claim");
+        return true;
+      },
+      releaseCell: async () => {
+        events.push("release");
+        return releaseOk();
+      },
+    });
+    const send = (path: string, claims: { subject?: string; epoch?: number }, method = "GET") =>
+      target.handler(
+        new Request(`http://localhost${path}`, {
+          method,
+          headers: {
+            authorization: `Bearer ${mint({ tenant: "agent-h", subject: "", ...claims })}`,
+          },
+        }),
+      );
+    return {
+      target,
+      events,
+      get: (epoch: number) => send("/api/connections", { epoch }),
+      release: (epoch: number, subject = "") => send(CELL_RELEASE_PATH, { epoch, subject }, "POST"),
+      send,
+    };
+  };
+
+  it("closes the cell, gives its claim back and fences the epoch it served", async () => {
+    const { target, events, get, release } = setup();
+    expect((await get(1)).status).toBe(200);
+    expect((await release(2)).status).toBe(200);
+    expect(target.openCells()).toBe(0);
+    expect(events).toEqual(["claim", "release"]);
+
+    expect((await get(1)).status).toBe(409);
+    expect((await get(2)).status).toBe(200);
+    await target.dispose();
+  });
+
+  it("answers without claiming a cell it does not hold", async () => {
+    const { target, events, release } = setup();
+    expect((await release(1)).status).toBe(200);
+    expect(events).toEqual([]);
+    await target.dispose();
+  });
+
+  it("refuses a stale epoch, a user's token and other methods, and keeps serving", async () => {
+    const { target, events, get, release, send } = setup();
+    expect((await get(5)).status).toBe(200);
+    expect((await release(4)).status).toBe(409);
+    expect((await release(6, "user:alice")).status).toBe(403);
+    expect((await send(CELL_RELEASE_PATH, { epoch: 6 })).status).toBe(405);
+    expect(target.openCells()).toBe(1);
+    expect(events).toEqual(["claim"]);
+    expect((await get(5)).status).toBe(200);
+    await target.dispose();
+  });
+
+  it("reports a claim it could not give back and gives it back on the next call", async () => {
+    let ok = false;
+    const { target, events, get, release } = setup(() => ok);
+    expect((await get(1)).status).toBe(200);
+    expect((await release(2)).status).toBe(503);
+    ok = true;
+    expect((await release(2)).status).toBe(200);
+    expect(events).toEqual(["claim", "release", "release"]);
+    await target.dispose();
+    expect(events).toEqual(["claim", "release", "release"]);
+  });
+
+  it("waits for an idle close under way before answering", async () => {
+    let finish = (_ok: boolean) => {};
+    const dir = mkdtempSync(join(tmpdir(), "shared-worker-closing-"));
+    const events: string[] = [];
+    const target = makeSharedWorker({
+      cellsDir: dir,
+      publicKey,
+      credentialsUrl: store.url,
+      webBaseUrl: "http://localhost",
+      createCells: true,
+      claimCell: async () => true,
+      releaseCell: () => {
+        events.push("release");
+        return new Promise<boolean>((resolve) => {
+          finish = resolve;
+        });
+      },
+    });
+    const send = (path: string, method: string) =>
+      target.handler(
+        new Request(`http://localhost${path}`, {
+          method,
+          headers: {
+            authorization: `Bearer ${mint({ tenant: "agent-i", subject: "" })}`,
+          },
+        }),
+      );
+    expect((await send("/api/connections", "GET")).status).toBe(200);
+    const closed = target.release("agent-i");
+    const answered = send(CELL_RELEASE_PATH, "POST").then((response) => {
+      events.push(`answered ${response.status}`);
+    });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(events).toEqual(["release"]);
+    finish(true);
+    await Promise.all([closed, answered]);
+    expect(events).toEqual(["release", "answered 200"]);
+    await target.dispose();
+  });
+});
+
+describe("shared worker takeover", () => {
+  it("takes a cell over only for an epoch newer than the one the cell has served", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "shared-worker-takeover-"));
+    const events: string[] = [];
+    const options = {
+      cellsDir: dir,
+      publicKey,
+      credentialsUrl: store.url,
+      webBaseUrl: "http://localhost",
+      createCells: true,
+      claimCell: async () => {
+        events.push("claim");
+        return true;
+      },
+      takeOverCell: async () => {
+        events.push("take over");
+        return true;
+      },
+      releaseCell: async () => true,
+    };
+    const get = (worker: SharedWorker, epoch: number) =>
+      worker.handler(
+        new Request("http://localhost/api/connections", {
+          headers: {
+            authorization: `Bearer ${mint({ tenant: "agent-moved", subject: "", epoch })}`,
+          },
+        }),
+      );
+
+    // The route arrives at epoch 3; a later bump while this worker holds the cell claims nothing.
+    const first = makeSharedWorker(options);
+    expect((await get(first, 3)).status).toBe(200);
+    expect((await get(first, 4)).status).toBe(200);
+    await first.dispose();
+    expect(events).toEqual(["take over"]);
+
+    // A replacement worker on the same route waits for the release instead of forcing it.
+    const replacement = makeSharedWorker(options);
+    expect((await get(replacement, 4)).status).toBe(200);
+    await replacement.release("agent-moved");
+    // A stale route is refused without a takeover; the moved route takes the cell over.
+    expect((await get(replacement, 3)).status).toBe(409);
+    expect((await get(replacement, 5)).status).toBe(200);
+    await replacement.dispose();
+    expect(events).toEqual(["take over", "claim", "claim", "take over"]);
+  });
+
+  it("refuses a moved cell it could not take over and falls back to a plain claim without a takeover hook", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "shared-worker-takeover-refused-"));
+    const events: string[] = [];
+    const base = {
+      cellsDir: dir,
+      publicKey,
+      credentialsUrl: store.url,
+      webBaseUrl: "http://localhost",
+      createCells: true,
+      claimCell: async () => {
+        events.push("claim");
+        return true;
+      },
+    };
+    const get = (worker: SharedWorker) =>
+      worker.handler(
+        new Request("http://localhost/api/connections", {
+          headers: {
+            authorization: `Bearer ${mint({ tenant: "agent-kept", subject: "", epoch: 2 })}`,
+          },
+        }),
+      );
+
+    const refused = makeSharedWorker({
+      ...base,
+      takeOverCell: async () => false,
+    });
+    expect((await get(refused)).status).toBe(503);
+    expect(refused.openCells()).toBe(0);
+    await refused.dispose();
+
+    const plain = makeSharedWorker(base);
+    expect((await get(plain)).status).toBe(200);
+    await plain.dispose();
+    expect(events).toEqual(["claim"]);
+  });
+
+  it("does not take over a cell whose recorded epoch cannot be read", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "shared-worker-takeover-unreadable-"));
+    mkdirSync(join(dir, "agent-unreadable", "epoch"), { recursive: true });
+    mkdirSync(join(dir, "agent-garbled"));
+    writeFileSync(join(dir, "agent-garbled", "epoch"), "not a number");
+    const events: string[] = [];
+    const cautious = makeSharedWorker({
+      cellsDir: dir,
+      publicKey,
+      credentialsUrl: store.url,
+      webBaseUrl: "http://localhost",
+      createCells: true,
+      claimCell: async () => {
+        events.push("claim");
+        return false;
+      },
+      takeOverCell: async () => {
+        events.push("take over");
+        return true;
+      },
+    });
+    for (const tenant of ["agent-unreadable", "agent-garbled"]) {
+      const response = await cautious.handler(
+        new Request("http://localhost/api/connections", {
+          headers: {
+            authorization: `Bearer ${mint({ tenant, subject: "", epoch: 9 })}`,
+          },
+        }),
+      );
+      expect(response.status).toBe(503);
+    }
+    await cautious.dispose();
+    expect(events).toEqual(["claim", "claim"]);
+  });
+});
+
 describe("shared worker cell creation", () => {
   const create = (target: SharedWorker, tenant: string, subject = "", method = "POST") =>
     target.handler(
       new Request(`http://localhost${CELL_CREATE_PATH}`, {
         method,
-        headers: { authorization: `Bearer ${mint({ tenant, subject, epoch: 1 })}` },
+        headers: {
+          authorization: `Bearer ${mint({ tenant, subject, epoch: 1 })}`,
+        },
       }),
     );
 
@@ -323,7 +590,9 @@ describe("shared worker cell creation", () => {
     const get = (tenant: string) =>
       creating.handler(
         new Request("http://localhost/api/connections", {
-          headers: { authorization: `Bearer ${mint({ tenant, subject: "", epoch: 1 })}` },
+          headers: {
+            authorization: `Bearer ${mint({ tenant, subject: "", epoch: 1 })}`,
+          },
         }),
       );
 

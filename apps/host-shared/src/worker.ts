@@ -5,14 +5,18 @@ import { join } from "node:path";
 import { makeCellApp, type CellApp } from "./cell-app";
 import { openCellDb } from "./cell-db";
 import { withCallerToken } from "./caller-token";
-import { admitEpoch } from "./epoch";
+import { admitEpoch, isNewerEpoch } from "./epoch";
 import { bearerToken, verifyDispatchToken, type DispatchClaims } from "./token";
 
 // ---------------------------------------------------------------------------
 // Shared worker: one process, many tenants. Each request carries a platform
 // signed {tenant, subject, epoch, exp}; the worker routes it to that tenant's
 // cell (its own SQLite file + Executor app), opening the cell on first use and
-// closing it after it has been idle. Mounting and leasing the disk under
+// closing it after it has been idle, or when the platform asks for the cell
+// back (`CELL_RELEASE_PATH`). A `/mcp` session is closed by its owner's
+// DELETE; the sweep also closes any session unused for `sessionIdleMs`, and a
+// cell holds at most `maxSessionsPerCell`, so a client that never closes its
+// sessions cannot keep them in memory while the cell stays busy. Mounting and leasing the disk under
 // `cellsDir/<tenant>` (and writing its `CELL_MARKER`) is the platform's job,
 // done ahead of time or asked of this worker for a tenant with no data yet
 // (`CELL_CREATE_PATH`); the worker only refuses epochs older than the one the
@@ -27,6 +31,10 @@ export interface SharedWorkerOptions {
   /** SQLite namespace of the cell schema. */
   readonly namespace?: string;
   readonly idleMs?: number;
+  /** How long an unused `/mcp` session is kept while its cell stays open. Defaults to 30 minutes. */
+  readonly sessionIdleMs?: number;
+  /** Most `/mcp` sessions one cell holds (default 256); the least recently used idle one makes room. */
+  readonly maxSessionsPerCell?: number;
   /**
    * Create a missing cell directory instead of answering 503. Off in
    * production, where a missing directory means the tenant's disk is not
@@ -39,6 +47,13 @@ export interface SharedWorkerOptions {
    */
   readonly claimCell?: (cellDir: string) => Promise<boolean>;
   /**
+   * Take a cell whose route the platform moved here: the request's epoch is
+   * newer than any the cell has served, so the worker that served it may be
+   * gone without releasing it. Used instead of `claimCell` for that claim;
+   * unset, the worker only ever waits for a release.
+   */
+  readonly takeOverCell?: (cellDir: string) => Promise<boolean>;
+  /**
    * Give the access taken by `claimCell` back once the cell is closed. `false`
    * keeps the claim, so a later close or shutdown tries again.
    */
@@ -47,11 +62,13 @@ export interface SharedWorkerOptions {
 
 export interface SharedWorker {
   readonly handler: (request: Request) => Promise<Response>;
-  /** Close idle cells now (the sweep timer calls this). */
+  /** Close idle cells and idle `/mcp` sessions now (the sweep timer calls this). */
   readonly sweep: () => Promise<void>;
   /** Close one tenant's cell once its in-flight requests finish. */
   readonly release: (tenant: string) => Promise<void>;
   readonly openCells: () => number;
+  /** Live `/mcp` sessions across the open cells. */
+  readonly openSessions: () => Promise<number>;
   readonly dispose: () => Promise<void>;
 }
 
@@ -59,6 +76,8 @@ interface Cell {
   readonly app: Promise<CellApp>;
   inFlight: number;
   lastUsed: number;
+  /** Run once the cell has no request in flight. */
+  readonly whenIdle: Array<() => void>;
 }
 
 /**
@@ -70,6 +89,15 @@ interface Cell {
  * nor create cells answers `503`: it has no proof the disk is mounted.
  */
 export const CELL_CREATE_PATH = "/api/cell/create";
+
+/**
+ * `POST` with a tenant-level token (empty `subject`): the platform takes the
+ * cell back. The worker records the token's epoch, which fences every older
+ * token, refuses new requests for the cell, lets the ones in flight finish,
+ * closes the cell and gives its claim back. `200` once the worker holds
+ * nothing for the tenant, which is also the answer when it never did.
+ */
+export const CELL_RELEASE_PATH = "/api/cell/release";
 
 const TENANT_ID = /^[A-Za-z0-9_-]{1,128}$/;
 
@@ -85,15 +113,18 @@ const text = (status: number, body: string) => new Response(body, { status });
 export const makeSharedWorker = (options: SharedWorkerOptions): SharedWorker => {
   const namespace = options.namespace ?? "executor_local";
   const idleMs = options.idleMs ?? 10 * 60_000;
+  const sessionIdleMs = options.sessionIdleMs ?? 30 * 60_000;
+  const maxSessions = options.maxSessionsPerCell ?? 256;
   const cells = new Map<string, Cell>();
   const held = new Map<string, Promise<boolean>>();
-  const closing = new Set<Promise<void>>();
+  const closing = new Map<string, Promise<void>>();
+  const releasing = new Map<string, Promise<boolean>>();
 
-  const claim = (tenant: string): Promise<boolean> => {
-    const claimCell = options.claimCell;
-    if (!claimCell) return Promise.resolve(true);
+  const claim = (tenant: string, moved: boolean): Promise<boolean> => {
     const existing = held.get(tenant);
     if (existing) return existing;
+    const claimCell = (moved ? options.takeOverCell : undefined) ?? options.claimCell;
+    if (!claimCell) return Promise.resolve(true);
     const claimed = claimCell(join(options.cellsDir, tenant));
     held.set(tenant, claimed);
     claimed.then((ok) => {
@@ -125,13 +156,15 @@ export const makeSharedWorker = (options: SharedWorkerOptions): SharedWorker => 
           publicKey: options.publicKey,
           credentialsUrl: options.credentialsUrl,
           webBaseUrl: options.webBaseUrl,
+          sessionIdleMs,
+          maxSessions,
         }),
       );
       // A cell that fails to build must not keep its database open; the next request retries.
       built.then(undefined, () => db.close());
       return built;
     });
-    const cell: Cell = { app, inFlight: 0, lastUsed: Date.now() };
+    const cell: Cell = { app, inFlight: 0, lastUsed: Date.now(), whenIdle: [] };
     cells.set(tenant, cell);
     app.then(
       () => undefined,
@@ -152,8 +185,55 @@ export const makeSharedWorker = (options: SharedWorkerOptions): SharedWorker => 
       .then(async () => {
         if (!cells.has(tenant)) await unclaim(tenant);
       });
-    closing.add(closed);
-    await closed.finally(() => closing.delete(closed));
+    const settled = closed.finally(() => {
+      if (closing.get(tenant) === settled) closing.delete(tenant);
+    });
+    closing.set(tenant, settled);
+    await settled;
+  };
+
+  const idle = (cell: Cell) =>
+    cell.inFlight === 0
+      ? Promise.resolve()
+      : new Promise<void>((resolve) => cell.whenIdle.push(resolve));
+
+  /** `false` when the claim could not be given back; the caller retries. */
+  const handBack = (tenant: string): Promise<boolean> => {
+    const running = releasing.get(tenant);
+    if (running) return running;
+    const released = (async () => {
+      const cell = cells.get(tenant);
+      if (cell) {
+        await idle(cell);
+        // A cell that failed to open has already dropped itself and its claim.
+        await cell.app.then(
+          () => close(tenant, cell),
+          () => undefined,
+        );
+      } else {
+        // A claim whose release failed earlier is still held with no cell open.
+        await unclaim(tenant);
+      }
+      return !held.has(tenant);
+    })().finally(() => releasing.delete(tenant));
+    releasing.set(tenant, released);
+    return released;
+  };
+
+  const releaseCell = async (claims: DispatchClaims): Promise<Response> => {
+    if (claims.subject) return text(403, "only the tenant releases its cell");
+    const tenant = claims.tenant;
+    // A release or an idle close already under way decides what is still held.
+    await Promise.allSettled([releasing.get(tenant), closing.get(tenant)]);
+    // Nothing held: the directory is not this worker's to read or write.
+    if (!(await (held.get(tenant) ?? Promise.resolve(cells.has(tenant)))))
+      return text(200, "released");
+    if (!admitEpoch(join(options.cellsDir, tenant), claims.epoch)) {
+      return text(409, "stale route epoch");
+    }
+    return (await handBack(tenant))
+      ? text(200, "released")
+      : text(503, "cell could not be released");
   };
 
   const createCell = async (claims: DispatchClaims): Promise<Response> => {
@@ -161,11 +241,13 @@ export const makeSharedWorker = (options: SharedWorkerOptions): SharedWorker => 
     const tenant = claims.tenant;
     const cellDir = join(options.cellsDir, tenant);
     const marker = join(cellDir, CELL_MARKER);
+    // A release or an idle close already under way decides what is still held.
+    await Promise.allSettled([releasing.get(tenant), closing.get(tenant)]);
     if (existsSync(marker)) return text(200, "created");
     // Only a claim proves the directory is on the shared disk.
     if (!options.claimCell && !options.createCells) return text(503, "cell not mounted");
     mkdirSync(cellDir, { recursive: true });
-    if (!(await claim(tenant))) return text(503, "cell held by another worker");
+    if (!(await claim(tenant, false))) return text(503, "cell held by another worker");
     writeFileSync(marker, "");
     if (!cells.has(tenant)) await unclaim(tenant);
     // A claim that could not be given back has not been flushed to the disk either.
@@ -183,6 +265,10 @@ export const makeSharedWorker = (options: SharedWorkerOptions): SharedWorker => 
     const claims = token ? verifyDispatchToken(token, options.publicKey) : null;
     if (!token || !claims) return text(401, "unauthorized");
     if (!TENANT_ID.test(claims.tenant)) return text(400, "invalid tenant");
+    if (new URL(request.url).pathname === CELL_RELEASE_PATH) {
+      return request.method === "POST" ? releaseCell(claims) : text(405, "method not allowed");
+    }
+    if (releasing.has(claims.tenant)) return text(503, "cell is being released");
     if (new URL(request.url).pathname === CELL_CREATE_PATH) {
       return request.method === "POST" ? createCell(claims) : text(405, "method not allowed");
     }
@@ -192,7 +278,18 @@ export const makeSharedWorker = (options: SharedWorkerOptions): SharedWorker => 
       mkdirSync(cellDir, { recursive: true });
       writeFileSync(join(cellDir, CELL_MARKER), "");
     }
-    if (!(await claim(claims.tenant))) return text(503, "cell held by another worker");
+    // Only a route the platform moved carries an epoch the cell has not served;
+    // a replacement worker on the same route sees the epoch it already has and waits.
+    const moved = isNewerEpoch(cellDir, claims.epoch);
+    const claimed = claim(claims.tenant, moved);
+    if (!(await claimed)) return text(503, "cell held by another worker");
+    // The claim can be given back while this request waited for it.
+    if (
+      releasing.has(claims.tenant) ||
+      (options.claimCell && held.get(claims.tenant) !== claimed)
+    ) {
+      return text(503, "cell is being released");
+    }
     if (!admitEpoch(cellDir, claims.epoch)) {
       if (!cells.has(claims.tenant)) await unclaim(claims.tenant);
       return text(409, "stale route epoch");
@@ -203,6 +300,7 @@ export const makeSharedWorker = (options: SharedWorkerOptions): SharedWorker => 
     return withCallerToken(token, async () => (await cell.app).handler(request)).finally(() => {
       cell.inFlight -= 1;
       cell.lastUsed = Date.now();
+      if (cell.inFlight === 0) for (const resolve of cell.whenIdle.splice(0)) resolve();
     });
   };
 
@@ -213,9 +311,21 @@ export const makeSharedWorker = (options: SharedWorkerOptions): SharedWorker => 
         .filter(([, cell]) => cell.lastUsed < cutoff)
         .map(([tenant, cell]) => close(tenant, cell)),
     );
+    // A cell that failed to open has no sessions; its own handler drops it.
+    await Promise.all(
+      [...cells.values()].map((cell) =>
+        cell.app.then(
+          (app) => app.sweepSessions(),
+          () => undefined,
+        ),
+      ),
+    );
   };
 
-  const timer = setInterval(() => void sweep(), Math.max(1_000, Math.min(idleMs, 60_000)));
+  const timer = setInterval(
+    () => void sweep(),
+    Math.max(1_000, Math.min(idleMs, sessionIdleMs, 60_000)),
+  );
   timer.unref();
 
   return {
@@ -226,12 +336,23 @@ export const makeSharedWorker = (options: SharedWorkerOptions): SharedWorker => 
       if (cell) await close(tenant, cell);
     },
     openCells: () => cells.size,
+    openSessions: async () => {
+      const counts = await Promise.all(
+        [...cells.values()].map((cell) =>
+          cell.app.then(
+            (app) => app.openSessions(),
+            () => 0,
+          ),
+        ),
+      );
+      return counts.reduce((total, count) => total + count, 0);
+    },
     dispose: async () => {
       clearInterval(timer);
       await Promise.all([...cells].map(async ([, cell]) => (await cell.app).dispose()));
       cells.clear();
       // A cell closing on its own still has its database open; give its claim back after.
-      await Promise.allSettled([...closing]);
+      await Promise.allSettled([...closing.values()]);
       await Promise.all([...held.keys()].map(unclaim));
     },
   };
