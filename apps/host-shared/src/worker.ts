@@ -87,7 +87,7 @@ export const makeSharedWorker = (options: SharedWorkerOptions): SharedWorker => 
   const idleMs = options.idleMs ?? 10 * 60_000;
   const cells = new Map<string, Cell>();
   const held = new Map<string, Promise<boolean>>();
-  const closing = new Set<Promise<void>>();
+  const closing = new Map<string, Promise<void>>();
   const releasing = new Map<string, Promise<boolean>>();
 
   const claim = (tenant: string): Promise<boolean> => {
@@ -153,8 +153,11 @@ export const makeSharedWorker = (options: SharedWorkerOptions): SharedWorker => 
       .then(async () => {
         if (!cells.has(tenant)) await unclaim(tenant);
       });
-    closing.add(closed);
-    await closed.finally(() => closing.delete(closed));
+    const settled = closed.finally(() => {
+      if (closing.get(tenant) === settled) closing.delete(tenant);
+    });
+    closing.set(tenant, settled);
+    await settled;
   };
 
   const idle = (cell: Cell) =>
@@ -188,9 +191,8 @@ export const makeSharedWorker = (options: SharedWorkerOptions): SharedWorker => 
   const releaseCell = async (claims: DispatchClaims): Promise<Response> => {
     if (claims.subject) return text(403, "only the tenant releases its cell");
     const tenant = claims.tenant;
-    const running = releasing.get(tenant);
-    if (running)
-      return (await running) ? text(200, "released") : text(503, "cell could not be released");
+    // A release or an idle close already under way decides what is still held.
+    await Promise.allSettled([releasing.get(tenant), closing.get(tenant)]);
     // Nothing held: the directory is not this worker's to read or write.
     if (!(await (held.get(tenant) ?? Promise.resolve(cells.has(tenant)))))
       return text(200, "released");
@@ -269,7 +271,7 @@ export const makeSharedWorker = (options: SharedWorkerOptions): SharedWorker => 
       await Promise.all([...cells].map(async ([, cell]) => (await cell.app).dispose()));
       cells.clear();
       // A cell closing on its own still has its database open; give its claim back after.
-      await Promise.allSettled([...closing]);
+      await Promise.allSettled([...closing.values()]);
       await Promise.all([...held.keys()].map(unclaim));
     },
   };

@@ -372,4 +372,42 @@ describe("shared worker cell release call", () => {
     await target.dispose();
     expect(events).toEqual(["claim", "release", "release"]);
   });
+
+  it("waits for an idle close under way before answering", async () => {
+    let finish = (_ok: boolean) => {};
+    const dir = mkdtempSync(join(tmpdir(), "shared-worker-closing-"));
+    const events: string[] = [];
+    const target = makeSharedWorker({
+      cellsDir: dir,
+      publicKey,
+      credentialsUrl: store.url,
+      webBaseUrl: "http://localhost",
+      createCells: true,
+      claimCell: async () => true,
+      releaseCell: () => {
+        events.push("release");
+        return new Promise<boolean>((resolve) => {
+          finish = resolve;
+        });
+      },
+    });
+    const send = (path: string, method: string) =>
+      target.handler(
+        new Request(`http://localhost${path}`, {
+          method,
+          headers: { authorization: `Bearer ${mint({ tenant: "agent-i", subject: "" })}` },
+        }),
+      );
+    expect((await send("/api/connections", "GET")).status).toBe(200);
+    const closed = target.release("agent-i");
+    const answered = send(CELL_RELEASE_PATH, "POST").then((response) => {
+      events.push(`answered ${response.status}`);
+    });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(events).toEqual(["release"]);
+    finish(true);
+    await Promise.all([closed, answered]);
+    expect(events).toEqual(["release", "answered 200"]);
+    await target.dispose();
+  });
 });
