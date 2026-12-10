@@ -243,12 +243,14 @@ export const makeSharedWorker = (options: SharedWorkerOptions): SharedWorker => 
     const marker = join(cellDir, CELL_MARKER);
     // A release or an idle close already under way decides what is still held.
     await Promise.allSettled([releasing.get(tenant), closing.get(tenant)]);
-    if (existsSync(marker)) return text(200, "created");
-    // Only a claim proves the directory is on the shared disk.
-    if (!options.claimCell && !options.createCells) return text(503, "cell not mounted");
-    mkdirSync(cellDir, { recursive: true });
-    if (!(await claim(tenant, false))) return text(503, "cell held by another worker");
-    writeFileSync(marker, "");
+    if (!existsSync(marker)) {
+      // Only a claim proves the directory is on the shared disk.
+      if (!options.claimCell && !options.createCells) return text(503, "cell not mounted");
+      mkdirSync(cellDir, { recursive: true });
+      if (!(await claim(tenant, false))) return text(503, "cell held by another worker");
+      writeFileSync(marker, "");
+    }
+    // Also gives back a claim an earlier create call could not.
     if (!cells.has(tenant)) await unclaim(tenant);
     // A claim that could not be given back has not been flushed to the disk either.
     return held.has(tenant) && !cells.has(tenant)

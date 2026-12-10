@@ -647,6 +647,9 @@ describe("shared worker cell creation", () => {
       releaseCell: async () => ++releases > 1,
     });
     expect((await create(flaky, "agent-new")).status).toBe(503);
+    // Asking again gives the kept claim back before answering.
+    expect((await create(flaky, "agent-new")).status).toBe(200);
+    expect(releases).toBe(2);
     await flaky.dispose();
     expect(releases).toBe(2);
   });
