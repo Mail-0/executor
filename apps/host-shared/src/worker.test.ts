@@ -581,6 +581,53 @@ describe("shared worker takeover", () => {
     await target.dispose();
   });
 
+  it("drops an open cell whose storage stopped taking writes, without a newer epoch", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "shared-worker-storage-lost-open-"));
+    const events: string[] = [];
+    const lost: string[] = [];
+    const target = makeSharedWorker({
+      cellsDir: dir,
+      publicKey,
+      credentialsUrl: store.url,
+      webBaseUrl: "http://localhost",
+      createCells: true,
+      claimCell: async () => {
+        events.push("claim");
+        return true;
+      },
+      releaseCell: async () => {
+        events.push("release");
+        return true;
+      },
+      storageLost: (cellDir) => lost.push(cellDir),
+    });
+    const get = () =>
+      target.handler(
+        new Request("http://localhost/api/connections", {
+          headers: {
+            authorization: `Bearer ${mint({ tenant: "agent-open", subject: "", epoch: 3 })}`,
+          },
+        }),
+      );
+    expect((await get()).status).toBe(200);
+    await target.sweep();
+    expect(target.openCells()).toBe(1);
+    expect(lost).toEqual([]);
+
+    // Another worker took the cell at a newer epoch; this one is never sent it.
+    const blocker = join(dir, "agent-open", "probe.tmp");
+    mkdirSync(blocker);
+    await target.sweep();
+    expect(target.openCells()).toBe(0);
+    expect(lost).toEqual([join(dir, "agent-open")]);
+    expect(events).toEqual(["claim"]);
+
+    rmSync(blocker, { recursive: true });
+    expect((await get()).status).toBe(200);
+    expect(events).toEqual(["claim", "claim"]);
+    await target.dispose();
+  });
+
   it("refuses a moved cell it could not take over and falls back to a plain claim without a takeover hook", async () => {
     const dir = mkdtempSync(join(tmpdir(), "shared-worker-takeover-refused-"));
     const events: string[] = [];

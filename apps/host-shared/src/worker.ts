@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { makeCellApp, type CellApp } from "./cell-app";
 import { openCellDb } from "./cell-db";
 import { withCallerToken } from "./caller-token";
-import { admitEpoch, fenceEpoch, isNewerEpoch } from "./epoch";
+import { admitEpoch, fenceEpoch, isNewerEpoch, isWritable } from "./epoch";
 import { bearerToken, verifyDispatchToken, type DispatchClaims } from "./token";
 
 // ---------------------------------------------------------------------------
@@ -338,6 +338,14 @@ export const makeSharedWorker = (options: SharedWorkerOptions): SharedWorker => 
   };
 
   const sweep = async () => {
+    // A cell taken over while it was open never sees a newer epoch here, so
+    // its storage is checked on its own: a lost cell is dropped, not released.
+    await Promise.all(
+      [...cells].map(async ([tenant, cell]) => {
+        if (await isWritable(join(options.cellsDir, tenant))) return;
+        if (cells.get(tenant) === cell) abandon(tenant);
+      }),
+    );
     const cutoff = Date.now() - idleMs;
     await Promise.all(
       [...cells]
