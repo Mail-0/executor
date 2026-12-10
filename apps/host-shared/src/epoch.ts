@@ -1,4 +1,5 @@
 import { closeSync, fsyncSync, openSync, readFileSync, renameSync, writeSync } from "node:fs";
+import { rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 // ---------------------------------------------------------------------------
@@ -83,3 +84,19 @@ export const admitEpoch = (cellDir: string, epoch: number): EpochAdmission =>
  */
 export const fenceEpoch = (cellDir: string, epoch: number): EpochAdmission =>
   record(cellDir, FENCE_FILE, epoch);
+
+const PROBE_FILE = "probe.tmp";
+
+/**
+ * Whether the cell's storage still takes a write. A cell another worker took
+ * over refuses it, at any route epoch.
+ */
+export const isWritable = (cellDir: string): Promise<boolean> => {
+  const probe = join(cellDir, PROBE_FILE);
+  return writeFile(probe, "", { flush: true })
+    .then(() => rm(probe, { force: true }))
+    .then(
+      () => true,
+      () => false,
+    );
+};

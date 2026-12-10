@@ -41,8 +41,8 @@ export const openCellDb = async (path: string, namespace: string): Promise<Execu
     db,
     fuma,
     close: async () => {
-      await client.execute("PRAGMA wal_checkpoint(TRUNCATE)");
-      client.close();
+      // Storage that refuses the checkpoint must not keep the handle open.
+      await client.execute("PRAGMA wal_checkpoint(TRUNCATE)").finally(() => client.close());
     },
   };
 };

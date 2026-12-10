@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { makeCellApp, type CellApp } from "./cell-app";
 import { openCellDb } from "./cell-db";
 import { withCallerToken } from "./caller-token";
-import { admitEpoch, fenceEpoch, isNewerEpoch } from "./epoch";
+import { admitEpoch, fenceEpoch, isNewerEpoch, isWritable } from "./epoch";
 import { bearerToken, verifyDispatchToken, type DispatchClaims } from "./token";
 
 // ---------------------------------------------------------------------------
@@ -159,10 +159,8 @@ export const makeSharedWorker = (options: SharedWorkerOptions): SharedWorker => 
     held.delete(tenant);
     const cell = cells.get(tenant);
     cells.delete(tenant);
-    void cell?.app.then(
-      (app) => app.dispose(),
-      () => undefined,
-    );
+    // Closing can fail on the storage that was just lost.
+    void cell?.app.then((app) => app.dispose()).then(undefined, () => undefined);
     options.storageLost?.(cellDir);
   };
 
@@ -331,13 +329,33 @@ export const makeSharedWorker = (options: SharedWorkerOptions): SharedWorker => 
     cell.inFlight += 1;
     cell.lastUsed = Date.now();
     return withCallerToken(token, async () => (await cell.app).handler(request)).finally(() => {
-      cell.inFlight -= 1;
       cell.lastUsed = Date.now();
-      if (cell.inFlight === 0) for (const resolve of cell.whenIdle.splice(0)) resolve();
+      leave(cell);
     });
   };
 
+  const leave = (cell: Cell) => {
+    cell.inFlight -= 1;
+    if (cell.inFlight === 0) for (const resolve of cell.whenIdle.splice(0)) resolve();
+  };
+
+  /** `false` for a cell whose disk is gone or refuses a write. Counts as in flight: the probe writes, so a release waits for it. */
+  const storageHeld = async (tenant: string, cell: Cell): Promise<boolean> => {
+    const cellDir = join(options.cellsDir, tenant);
+    if (!existsSync(join(cellDir, CELL_MARKER))) return false;
+    cell.inFlight += 1;
+    return isWritable(cellDir).finally(() => leave(cell));
+  };
+
   const sweep = async () => {
+    // A cell taken over while it was open never sees a newer epoch here, so
+    // its storage is checked on its own: a lost cell is dropped, not released.
+    await Promise.all(
+      [...cells].map(async ([tenant, cell]) => {
+        if (await storageHeld(tenant, cell)) return;
+        if (cells.get(tenant) === cell) abandon(tenant);
+      }),
+    );
     const cutoff = Date.now() - idleMs;
     await Promise.all(
       [...cells]
