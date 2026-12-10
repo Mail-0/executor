@@ -25,6 +25,7 @@ const hook = (name: string) => {
   };
 };
 const claimHook = hook("EXECUTOR_CELL_CLAIM_COMMAND");
+const takeOverHook = hook("EXECUTOR_CELL_TAKEOVER_COMMAND");
 const releaseHook = hook("EXECUTOR_CELL_RELEASE_COMMAND");
 
 const worker = makeSharedWorker({
@@ -33,6 +34,7 @@ const worker = makeSharedWorker({
   credentialsUrl: required("EXECUTOR_CREDENTIALS_URL"),
   webBaseUrl: required("EXECUTOR_WEB_BASE_URL"),
   claimCell: claimHook,
+  takeOverCell: takeOverHook,
   releaseCell: releaseHook,
 });
 

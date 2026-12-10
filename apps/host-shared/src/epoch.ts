@@ -10,7 +10,8 @@ import { join } from "node:path";
 
 const EPOCH_FILE = "epoch";
 
-const readEpoch = (cellDir: string): number => {
+/** The highest epoch the cell has served; 0 for a cell that has served none. */
+export const recordedEpoch = (cellDir: string): number => {
   const raw = (() => {
     // oxlint-disable-next-line executor/no-try-catch-or-throw -- boundary: a fresh cell has no epoch file yet
     try {
@@ -34,7 +35,7 @@ const writeEpoch = (cellDir: string, epoch: number): void => {
 
 /** `true` when `epoch` may use the cell; records it when it is newer. */
 export const admitEpoch = (cellDir: string, epoch: number): boolean => {
-  const current = readEpoch(cellDir);
+  const current = recordedEpoch(cellDir);
   if (epoch < current) return false;
   if (epoch > current) writeEpoch(cellDir, epoch);
   return true;
