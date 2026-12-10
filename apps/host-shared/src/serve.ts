@@ -27,6 +27,17 @@ const hook = (name: string) => {
 const claimHook = hook("EXECUTOR_CELL_CLAIM_COMMAND");
 const takeOverHook = hook("EXECUTOR_CELL_TAKEOVER_COMMAND");
 const releaseHook = hook("EXECUTOR_CELL_RELEASE_COMMAND");
+// Run when a held cell refuses a write because another worker took it over,
+// e.g. to remount the shared disk; at most one run at a time.
+const storageLostHook = hook("EXECUTOR_STORAGE_LOST_COMMAND");
+let recovering = false;
+const storageLost = (cellDir: string) => {
+  if (!storageLostHook || recovering) return;
+  recovering = true;
+  void storageLostHook(cellDir).finally(() => {
+    recovering = false;
+  });
+};
 
 // Optional overrides of the `/mcp` session reclaim: EXECUTOR_SESSION_IDLE_MS
 // (default 30 minutes) and EXECUTOR_CELL_MAX_SESSIONS (default 256).
@@ -45,6 +56,7 @@ const worker = makeSharedWorker({
   claimCell: claimHook,
   takeOverCell: takeOverHook,
   releaseCell: releaseHook,
+  storageLost,
 });
 
 // Tool executions can wait on slow upstreams for minutes; Bun's default 10 s
