@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -483,6 +483,102 @@ describe("shared worker takeover", () => {
     expect((await get(replacement, 5)).status).toBe(200);
     await replacement.dispose();
     expect(events).toEqual(["take over", "claim", "claim", "take over"]);
+  });
+
+  it("takes over a cell whose release fenced the new epoch and never gave the claim back", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "shared-worker-half-release-"));
+    const base = {
+      cellsDir: dir,
+      publicKey,
+      credentialsUrl: store.url,
+      webBaseUrl: "http://localhost",
+      createCells: true,
+    };
+    const call = (worker: SharedWorker, epoch: number, path = "/api/connections") =>
+      worker.handler(
+        new Request(`http://localhost${path}`, {
+          method: path === CELL_RELEASE_PATH ? "POST" : "GET",
+          headers: {
+            authorization: `Bearer ${mint({ tenant: "agent-half", subject: "", epoch })}`,
+          },
+        }),
+      );
+
+    // The old worker fences epoch 2 and then fails to give the claim back, as if it died there.
+    const old = makeSharedWorker({
+      ...base,
+      claimCell: async () => true,
+      releaseCell: async () => false,
+    });
+    expect((await call(old, 1)).status).toBe(200);
+    expect((await call(old, 2, CELL_RELEASE_PATH)).status).toBe(503);
+
+    const events: string[] = [];
+    const next = makeSharedWorker({
+      ...base,
+      claimCell: async () => {
+        events.push("claim");
+        return false;
+      },
+      takeOverCell: async () => {
+        events.push("take over");
+        return true;
+      },
+      releaseCell: async () => true,
+    });
+    expect((await call(next, 1)).status).toBe(503);
+    expect((await call(next, 2)).status).toBe(200);
+    expect(events).toEqual(["claim", "take over"]);
+    expect((await call(next, 1)).status).toBe(409);
+    await next.dispose();
+  });
+
+  it("drops a cell whose storage refuses the new epoch and claims it afresh", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "shared-worker-storage-lost-"));
+    const events: string[] = [];
+    const lost: string[] = [];
+    const target = makeSharedWorker({
+      cellsDir: dir,
+      publicKey,
+      credentialsUrl: store.url,
+      webBaseUrl: "http://localhost",
+      createCells: true,
+      claimCell: async () => {
+        events.push("claim");
+        return true;
+      },
+      takeOverCell: async () => {
+        events.push("take over");
+        return true;
+      },
+      releaseCell: async () => {
+        events.push("release");
+        return true;
+      },
+      storageLost: (cellDir) => lost.push(cellDir),
+    });
+    const get = (epoch: number) =>
+      target.handler(
+        new Request("http://localhost/api/connections", {
+          headers: {
+            authorization: `Bearer ${mint({ tenant: "agent-lost", subject: "", epoch })}`,
+          },
+        }),
+      );
+    expect((await get(0)).status).toBe(200);
+
+    // Another worker took the cell: the epoch record can no longer be written here.
+    const blocker = join(dir, "agent-lost", "epoch.tmp");
+    mkdirSync(blocker);
+    expect((await get(1)).status).toBe(503);
+    expect(target.openCells()).toBe(0);
+    expect(lost).toEqual([join(dir, "agent-lost")]);
+
+    // Once the storage is back the worker takes the moved cell instead of trusting its old claim.
+    rmSync(blocker, { recursive: true });
+    expect((await get(1)).status).toBe(200);
+    expect(events).toEqual(["claim", "take over"]);
+    await target.dispose();
   });
 
   it("refuses a moved cell it could not take over and falls back to a plain claim without a takeover hook", async () => {

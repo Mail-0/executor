@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { makeCellApp, type CellApp } from "./cell-app";
 import { openCellDb } from "./cell-db";
 import { withCallerToken } from "./caller-token";
-import { admitEpoch, isNewerEpoch } from "./epoch";
+import { admitEpoch, fenceEpoch, isNewerEpoch } from "./epoch";
 import { bearerToken, verifyDispatchToken, type DispatchClaims } from "./token";
 
 // ---------------------------------------------------------------------------
@@ -58,6 +58,12 @@ export interface SharedWorkerOptions {
    * keeps the claim, so a later close or shutdown tries again.
    */
   readonly releaseCell?: (cellDir: string) => Promise<boolean>;
+  /**
+   * Called when a cell this worker believed it held refused a write: another
+   * worker took it over. The host decides how to get its storage back (for
+   * example remount the shared disk and restart).
+   */
+  readonly storageLost?: (cellDir: string) => void;
 }
 
 export interface SharedWorker {
@@ -92,8 +98,7 @@ export const CELL_CREATE_PATH = "/api/cell/create";
 
 /**
  * `POST` with a tenant-level token (empty `subject`): the platform takes the
- * cell back. The worker records the token's epoch, which fences every older
- * token, refuses new requests for the cell, lets the ones in flight finish,
+ * cell back. The worker fences every token older than this one's epoch, refuses new requests for the cell, lets the ones in flight finish,
  * closes the cell and gives its claim back. `200` once the worker holds
  * nothing for the tenant, which is also the answer when it never did.
  */
@@ -142,6 +147,23 @@ export const makeSharedWorker = (options: SharedWorkerOptions): SharedWorker => 
     if (await options.releaseCell(cellDir)) return;
     console.error(`[shared-worker] could not release ${cellDir}; keeping the claim`);
     if (!held.has(tenant)) held.set(tenant, claimed);
+  };
+
+  /**
+   * Drops a cell whose storage refused a write. Its claim is not given back:
+   * another worker holds it now, and the next request claims it afresh.
+   */
+  const abandon = (tenant: string) => {
+    const cellDir = join(options.cellsDir, tenant);
+    console.error(`[shared-worker] ${cellDir} refused a write; dropping the cell and its claim`);
+    held.delete(tenant);
+    const cell = cells.get(tenant);
+    cells.delete(tenant);
+    void cell?.app.then(
+      (app) => app.dispose(),
+      () => undefined,
+    );
+    options.storageLost?.(cellDir);
   };
 
   const open = (tenant: string): Cell => {
@@ -228,8 +250,12 @@ export const makeSharedWorker = (options: SharedWorkerOptions): SharedWorker => 
     // Nothing held: the directory is not this worker's to read or write.
     if (!(await (held.get(tenant) ?? Promise.resolve(cells.has(tenant)))))
       return text(200, "released");
-    if (!admitEpoch(join(options.cellsDir, tenant), claims.epoch)) {
-      return text(409, "stale route epoch");
+    const fenced = fenceEpoch(join(options.cellsDir, tenant), claims.epoch);
+    if (fenced === "stale") return text(409, "stale route epoch");
+    if (fenced === "unwritable") {
+      // Another worker took the cell: nothing here is left to give back.
+      abandon(tenant);
+      return text(200, "released");
     }
     return (await handBack(tenant))
       ? text(200, "released")
@@ -292,9 +318,14 @@ export const makeSharedWorker = (options: SharedWorkerOptions): SharedWorker => 
     ) {
       return text(503, "cell is being released");
     }
-    if (!admitEpoch(cellDir, claims.epoch)) {
+    const admitted = admitEpoch(cellDir, claims.epoch);
+    if (admitted === "stale") {
       if (!cells.has(claims.tenant)) await unclaim(claims.tenant);
       return text(409, "stale route epoch");
+    }
+    if (admitted === "unwritable") {
+      abandon(claims.tenant);
+      return text(503, "cell storage refused a write");
     }
     const cell = open(claims.tenant);
     cell.inFlight += 1;

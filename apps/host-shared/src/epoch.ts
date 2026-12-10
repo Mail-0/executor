@@ -9,17 +9,21 @@ import { join } from "node:path";
 // ---------------------------------------------------------------------------
 
 const EPOCH_FILE = "epoch";
+// The epoch a release call fenced the cell at. Kept apart from the epoch the
+// cell has served: a worker that records it and then dies before giving the
+// cell back must still look moved to the worker the route now names.
+const FENCE_FILE = "fence";
 
 const parseEpoch = (raw: string): number | undefined => {
   const parsed = Number.parseInt(raw, 10);
   return Number.isInteger(parsed) && parsed >= 0 ? parsed : undefined;
 };
 
-/** The highest epoch the cell has served, 0 for a fresh cell; `undefined` when the record cannot be read. */
-const readEpoch = (cellDir: string): number | undefined => {
+/** The epoch recorded in `file`, 0 when there is none; `undefined` when the record cannot be read. */
+const readEpoch = (cellDir: string, file: string): number | undefined => {
   // oxlint-disable-next-line executor/no-try-catch-or-throw -- boundary: a fresh cell has no epoch file yet
   try {
-    return parseEpoch(readFileSync(join(cellDir, EPOCH_FILE), "utf8"));
+    return parseEpoch(readFileSync(join(cellDir, file), "utf8"));
   } catch (error) {
     return isMissing(error) ? 0 : undefined;
   }
@@ -34,23 +38,48 @@ const isMissing = (error: unknown): boolean =>
  * caller must not take a cell over on a read error.
  */
 export const isNewerEpoch = (cellDir: string, epoch: number): boolean => {
-  const current = readEpoch(cellDir);
-  return current !== undefined && epoch > current;
+  const served = readEpoch(cellDir, EPOCH_FILE);
+  return served !== undefined && epoch > served;
 };
 
-const writeEpoch = (cellDir: string, epoch: number): void => {
-  const temporary = join(cellDir, `${EPOCH_FILE}.tmp`);
-  const fd = openSync(temporary, "w");
-  writeSync(fd, String(epoch));
-  fsyncSync(fd);
-  closeSync(fd);
-  renameSync(temporary, join(cellDir, EPOCH_FILE));
+/** `false` when the cell's storage refused the write. */
+const writeEpoch = (cellDir: string, file: string, epoch: number): boolean => {
+  const temporary = join(cellDir, `${file}.tmp`);
+  // oxlint-disable-next-line executor/no-try-catch-or-throw -- boundary: a cell another worker took over is read-only here
+  try {
+    const fd = openSync(temporary, "w");
+    // oxlint-disable-next-line executor/no-try-catch-or-throw -- boundary: the descriptor is closed whether or not the write lands
+    try {
+      writeSync(fd, String(epoch));
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+    renameSync(temporary, join(cellDir, file));
+    return true;
+  } catch {
+    return false;
+  }
 };
 
-/** `true` when `epoch` may use the cell; records it when it is newer. */
-export const admitEpoch = (cellDir: string, epoch: number): boolean => {
-  const current = readEpoch(cellDir) ?? 0;
-  if (epoch < current) return false;
-  if (epoch > current) writeEpoch(cellDir, epoch);
-  return true;
+/** `unwritable`: the epoch is newer but the cell's storage refused the record, so the cell is not this worker's. */
+export type EpochAdmission = "admitted" | "stale" | "unwritable";
+
+const record = (cellDir: string, file: string, epoch: number): EpochAdmission => {
+  const served = readEpoch(cellDir, EPOCH_FILE) ?? 0;
+  const fenced = readEpoch(cellDir, FENCE_FILE) ?? 0;
+  if (epoch < Math.max(served, fenced)) return "stale";
+  if (epoch <= (file === EPOCH_FILE ? served : fenced)) return "admitted";
+  return writeEpoch(cellDir, file, epoch) ? "admitted" : "unwritable";
 };
+
+/** Whether `epoch` may use the cell; records it as served when it is newer. */
+export const admitEpoch = (cellDir: string, epoch: number): EpochAdmission =>
+  record(cellDir, EPOCH_FILE, epoch);
+
+/**
+ * Fences every epoch older than `epoch` without counting it as served, so the
+ * worker the route moves to still sees a newer epoch and may take the cell over.
+ */
+export const fenceEpoch = (cellDir: string, epoch: number): EpochAdmission =>
+  record(cellDir, FENCE_FILE, epoch);
