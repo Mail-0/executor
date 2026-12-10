@@ -83,6 +83,31 @@ describe("quickjs executor", () => {
     });
   });
 
+  it.effect("decodes UTF-8 split across streamed chunks and encodes into a buffer", () =>
+    Effect.gen(function* () {
+      const result = yield* executor.execute(
+        `
+        const bytes = new TextEncoder().encode("\\ufeffa\\u00e9\\ud83d\\udc4b");
+        const decoder = new TextDecoder("utf-8", { fatal: true });
+        const streamed = Array.from(bytes, (_, index) => decoder.decode(bytes.subarray(index, index + 1), { stream: true })).join("") + decoder.decode();
+        const again = decoder.decode(bytes);
+        const target = new Uint8Array(4);
+        const into = new TextEncoder().encodeInto("a\\u00e9\\ud83d\\udc4b", target);
+        return { streamed, again, into, target: Array.from(target) };
+        `,
+        makeTestInvoker({}),
+      );
+
+      expect(result.error).toBeUndefined();
+      expect(result.result).toEqual({
+        streamed: "a\u00e9\ud83d\udc4b",
+        again: "a\u00e9\ud83d\udc4b",
+        into: { read: 2, written: 3 },
+        target: [0x61, 0xc3, 0xa9, 0],
+      });
+    }),
+  );
+
   it.effect("decodes malformed UTF-8 with replacement characters unless fatal", () =>
     Effect.gen(function* () {
       const result = yield* executor.execute(

@@ -63,29 +63,53 @@ export const WEB_ENCODING_GLOBALS_SOURCE = String.raw`(() => {
 
   const UTF8_LABELS = ["utf-8", "utf8", "unicode-1-1-utf-8"];
 
+  const utf8Bytes = (code) => {
+    if (code < 0x80) return [code];
+    if (code < 0x800) return [0xc0 | (code >> 6), 0x80 | (code & 63)];
+    if (code < 0x10000) return [0xe0 | (code >> 12), 0x80 | ((code >> 6) & 63), 0x80 | (code & 63)];
+    return [0xf0 | (code >> 18), 0x80 | ((code >> 12) & 63), 0x80 | ((code >> 6) & 63), 0x80 | (code & 63)];
+  };
+  // Each code point with the number of UTF-16 units it took; lone surrogates become U+FFFD.
+  const codePoints = function* (text) {
+    for (let i = 0; i < text.length; i++) {
+      let code = text.charCodeAt(i);
+      let units = 1;
+      if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) {
+        const next = text.charCodeAt(i + 1);
+        if (next >= 0xdc00 && next <= 0xdfff) {
+          code = 0x10000 + ((code - 0xd800) << 10) + (next - 0xdc00);
+          units = 2;
+          i++;
+        }
+      }
+      if (code >= 0xd800 && code <= 0xdfff) code = 0xfffd;
+      yield [code, units];
+    }
+  };
+
   class TextEncoder {
     get encoding() {
       return "utf-8";
     }
     encode(input = "") {
-      const text = String(input);
       const bytes = [];
-      for (let i = 0; i < text.length; i++) {
-        let code = text.charCodeAt(i);
-        if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) {
-          const next = text.charCodeAt(i + 1);
-          if (next >= 0xdc00 && next <= 0xdfff) {
-            code = 0x10000 + ((code - 0xd800) << 10) + (next - 0xdc00);
-            i++;
-          }
-        }
-        if (code >= 0xd800 && code <= 0xdfff) code = 0xfffd;
-        if (code < 0x80) bytes.push(code);
-        else if (code < 0x800) bytes.push(0xc0 | (code >> 6), 0x80 | (code & 63));
-        else if (code < 0x10000) bytes.push(0xe0 | (code >> 12), 0x80 | ((code >> 6) & 63), 0x80 | (code & 63));
-        else bytes.push(0xf0 | (code >> 18), 0x80 | ((code >> 12) & 63), 0x80 | ((code >> 6) & 63), 0x80 | (code & 63));
-      }
+      for (const [code] of codePoints(String(input))) bytes.push(...utf8Bytes(code));
       return new Uint8Array(bytes);
+    }
+    encodeInto(source, destination) {
+      if (!(destination instanceof Uint8Array)) {
+        throw new TypeError("TextEncoder.encodeInto: destination must be a Uint8Array.");
+      }
+      let read = 0;
+      let written = 0;
+      for (const [code, units] of codePoints(String(source))) {
+        const bytes = utf8Bytes(code);
+        if (written + bytes.length > destination.length) break;
+        destination.set(bytes, written);
+        written += bytes.length;
+        read += units;
+      }
+      return { read, written };
     }
   }
 
@@ -96,18 +120,32 @@ export const WEB_ENCODING_GLOBALS_SOURCE = String.raw`(() => {
       }
       this.fatal = Boolean(options && options.fatal);
       this.ignoreBOM = Boolean(options && options.ignoreBOM);
+      this.pending = [];
+      this.started = false;
     }
     get encoding() {
       return "utf-8";
     }
-    decode(input) {
-      if (input === undefined) return "";
-      let bytes;
-      if (input instanceof ArrayBuffer) bytes = new Uint8Array(input);
-      else if (ArrayBuffer.isView(input)) bytes = new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+    decode(input, options = {}) {
+      let chunk;
+      if (input === undefined) chunk = new Uint8Array(0);
+      else if (input instanceof ArrayBuffer) chunk = new Uint8Array(input);
+      else if (ArrayBuffer.isView(input)) chunk = new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
       else throw new TypeError("TextDecoder.decode: input must be an ArrayBuffer or ArrayBufferView.");
+      const stream = Boolean(options && options.stream);
+      const bytes = this.pending.length > 0 ? Uint8Array.from([...this.pending, ...chunk]) : chunk;
+      this.pending = [];
       let output = "";
-      let i = !this.ignoreBOM && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf ? 3 : 0;
+      let i = 0;
+      if (!this.started) {
+        // With stream, a BOM split across chunks waits for the rest of its bytes.
+        if (stream && !this.ignoreBOM && bytes.length < 3 && [0xef, 0xbb, 0xbf].slice(0, bytes.length).every((byte, index) => bytes[index] === byte)) {
+          this.pending = Array.from(bytes);
+          return "";
+        }
+        if (!this.ignoreBOM && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) i = 3;
+        this.started = bytes.length > 0;
+      }
       const replace = () => {
         if (this.fatal) throw new TypeError("TextDecoder.decode: the encoded data was not valid utf-8.");
         output += "\uFFFD";
@@ -147,6 +185,10 @@ export const WEB_ENCODING_GLOBALS_SOURCE = String.raw`(() => {
           consumed++;
         }
         if (consumed <= needed) {
+          if (stream && i + consumed === bytes.length) {
+            this.pending = Array.from(bytes.subarray(i));
+            break;
+          }
           replace();
           i += consumed;
           continue;
@@ -154,6 +196,7 @@ export const WEB_ENCODING_GLOBALS_SOURCE = String.raw`(() => {
         output += String.fromCodePoint(code);
         i += consumed;
       }
+      if (!stream) this.started = false;
       return output;
     }
   }
