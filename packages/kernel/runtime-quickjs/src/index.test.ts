@@ -27,6 +27,109 @@ const makeTestInvoker = (
 const executor = makeQuickJsExecutor({ timeoutMs: 5_000 });
 
 describe("quickjs executor", () => {
+  it.effect("provides btoa and atob with Web semantics", () =>
+    Effect.gen(function* () {
+      const result = yield* executor.execute(
+        `
+        let wide = null;
+        try { btoa("\\u2713"); } catch (error) { wide = error.name; }
+        let malformed = null;
+        try { atob("abcde"); } catch (error) { malformed = error.name; }
+        return {
+          encoded: btoa("hello"),
+          latin1: btoa("\\u00e9"),
+          decoded: atob("aGVs bG8="),
+          unpadded: atob("aGVsbG8"),
+          wide,
+          malformed,
+        };
+        `,
+        makeTestInvoker({}),
+      );
+
+      expect(result.error).toBeUndefined();
+      expect(result.result).toEqual({
+        encoded: "aGVsbG8=",
+        latin1: "6Q==",
+        decoded: "hello",
+        unpadded: "hello",
+        wide: "InvalidCharacterError",
+        malformed: "InvalidCharacterError",
+      });
+    }),
+  );
+
+  it.effect("encodes a UTF-8 mail message as base64url like Node", () => {
+    const message =
+      "To: someone@example.com\r\nSubject: Caf\u00e9 \ud83d\udc4b\r\n\r\nSmart \u201cquotes\u201d and \u00e9mojis \ud83c\udf89";
+    return Effect.gen(function* () {
+      const result = yield* executor.execute(
+        `
+        const message = ${JSON.stringify(message)};
+        const bytes = new TextEncoder().encode(message);
+        const raw = btoa(String.fromCharCode(...bytes)).replace(/\\+/g, "-").replace(/\\//g, "_").replace(/=+$/, "");
+        const back = new TextDecoder().decode(Uint8Array.from(atob(raw.replace(/-/g, "+").replace(/_/g, "/")), (c) => c.charCodeAt(0)));
+        return { raw, bytes: Array.from(bytes), roundTrip: back === message };
+        `,
+        makeTestInvoker({}),
+      );
+
+      expect(result.error).toBeUndefined();
+      expect(result.result).toEqual({
+        raw: Buffer.from(message, "utf8").toString("base64url"),
+        bytes: Array.from(Buffer.from(message, "utf8")),
+        roundTrip: true,
+      });
+    });
+  });
+
+  it.effect("decodes UTF-8 split across streamed chunks and encodes into a buffer", () =>
+    Effect.gen(function* () {
+      const result = yield* executor.execute(
+        `
+        const bytes = new TextEncoder().encode("\\ufeffa\\u00e9\\ud83d\\udc4b");
+        const decoder = new TextDecoder("utf-8", { fatal: true });
+        const streamed = Array.from(bytes, (_, index) => decoder.decode(bytes.subarray(index, index + 1), { stream: true })).join("") + decoder.decode();
+        const again = decoder.decode(bytes);
+        const target = new Uint8Array(4);
+        const into = new TextEncoder().encodeInto("a\\u00e9\\ud83d\\udc4b", target);
+        return { streamed, again, into, target: Array.from(target) };
+        `,
+        makeTestInvoker({}),
+      );
+
+      expect(result.error).toBeUndefined();
+      expect(result.result).toEqual({
+        streamed: "a\u00e9\ud83d\udc4b",
+        again: "a\u00e9\ud83d\udc4b",
+        into: { read: 2, written: 3 },
+        target: [0x61, 0xc3, 0xa9, 0],
+      });
+    }),
+  );
+
+  it.effect("decodes malformed UTF-8 with replacement characters unless fatal", () =>
+    Effect.gen(function* () {
+      const result = yield* executor.execute(
+        `
+        const bytes = new Uint8Array([0x61, 0xff, 0xe2, 0x82, 0x62, 0xf0, 0x9f, 0x98, 0x80]);
+        let fatal = null;
+        try { new TextDecoder("utf-8", { fatal: true }).decode(bytes); } catch (error) { fatal = error.name; }
+        return { text: new TextDecoder().decode(bytes), fatal };
+        `,
+        makeTestInvoker({}),
+      );
+
+      expect(result.error).toBeUndefined();
+      expect(result.result).toEqual({
+        text: new TextDecoder().decode(
+          new Uint8Array([0x61, 0xff, 0xe2, 0x82, 0x62, 0xf0, 0x9f, 0x98, 0x80]),
+        ),
+        fatal: "TypeError",
+      });
+    }),
+  );
+
   it.effect("runs plain code", () =>
     Effect.gen(function* () {
       const result = yield* executor.execute(`return 1 + 2`, makeTestInvoker({}));
