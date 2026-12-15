@@ -29,6 +29,7 @@ export const makeSigner = () => {
 
 /** An in-memory credential store that records which caller token each request carried. */
 export const startCredentialStore = async () => {
+  const deniedWriters = new Set<string>();
   const items = new Map<string, string>();
   const callers: string[] = [];
   const server: Server = createServer((request, response) => {
@@ -46,6 +47,10 @@ export const startCredentialStore = async () => {
       response.writeHead(204).end();
       return;
     }
+    if (deniedWriters.has(request.headers.authorization ?? "")) {
+      response.writeHead(403).end();
+      return;
+    }
     const chunks: Buffer[] = [];
     request.on("data", (chunk: Buffer) => chunks.push(chunk));
     request.on("end", () => {
@@ -58,6 +63,7 @@ export const startCredentialStore = async () => {
   const { port } = server.address() as AddressInfo;
   return {
     url: `http://127.0.0.1:${port}`,
+    deniedWriters,
     items,
     callers,
     close: () => new Promise<void>((resolve) => server.close(() => resolve())),

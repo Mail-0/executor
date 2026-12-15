@@ -5,6 +5,8 @@ import type { AnySchema, AnyTable, Schema as FumaSchema } from "@executor-js/fum
 export class StorageError extends Data.TaggedError("StorageError")<{
   readonly message: string;
   readonly cause: unknown;
+  /** The credential provider explicitly refused access for this caller. */
+  readonly credentialForbidden?: boolean;
 }> {}
 
 export class UniqueViolationError extends Data.TaggedError("UniqueViolationError")<{
