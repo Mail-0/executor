@@ -1,5 +1,5 @@
 import { HttpApiBuilder } from "effect/unstable/httpapi";
-import { Effect } from "effect";
+import { Effect, Predicate } from "effect";
 
 import { capture } from "@executor-js/api";
 import {
@@ -16,6 +16,7 @@ import {
 } from "@executor-js/sdk";
 
 import { ExecutorApi } from "../api";
+import { CredentialForbidden } from "../connections/api";
 import { ExecutorService } from "../services";
 
 /** Reads the integration's declared auth methods once per slug — a list spans
@@ -109,7 +110,15 @@ export const ConnectionsHandlers = HttpApiBuilder.group(ExecutorApi, "connection
           const executor = yield* ExecutorService;
           // The payload is the discriminated `CreateConnectionInput` union
           // (`{ value }` | `{ values }` | `{ from }`); pass it through verbatim.
-          const created = yield* executor.connections.create(payload as CreateConnectionInput);
+          const created = yield* executor.connections
+            .create(payload as CreateConnectionInput)
+            .pipe(
+              Effect.mapError((error) =>
+                Predicate.isTagged(error, "StorageError") && error.credentialForbidden
+                  ? new CredentialForbidden({ message: "Credential store denied access" })
+                  : error,
+              ),
+            );
           const authMethodsFor = yield* declaredAuthMethodsReader;
           return toResponse(created, yield* authMethodsFor(created.integration));
         }),

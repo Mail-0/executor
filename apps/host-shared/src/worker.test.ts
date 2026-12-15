@@ -75,6 +75,26 @@ describe("shared worker", () => {
     expect((await call("garbage", "/api/connections")).status).toBe(401);
   });
 
+  it("reports a forbidden credential write when creating a connection", async () => {
+    const token = mint({ tenant: "agent-denied", subject: "user:alice" });
+    store.deniedWriters.add(`Bearer ${token}`);
+    const added = await call(token, "/api/openapi/specs", {
+      spec: { kind: "blob", value: TINY_SPEC },
+      slug: "tiny",
+      baseUrl: "",
+    });
+    expect(added.status).toBe(200);
+    const response = await call(token, "/api/connections", {
+      owner: "org",
+      name: "default",
+      integration: "tiny",
+      template: "bearer",
+      value: "denied-value",
+    });
+    expect(response.status).toBe(403);
+    expect(await response.json()).toMatchObject({ _tag: "CredentialForbidden" });
+  });
+
   it("keeps users apart inside a cell and forwards each caller's own token", async () => {
     const alice = mint({ tenant: "agent-a", subject: "user:alice" });
     const bob = mint({ tenant: "agent-a", subject: "user:bob" });

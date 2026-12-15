@@ -167,6 +167,12 @@ const CheckHealthQuery = Schema.Struct({
 // Error schemas with HTTP status annotations
 // ---------------------------------------------------------------------------
 
+export class CredentialForbidden extends Schema.TaggedErrorClass<CredentialForbidden>()(
+  "CredentialForbidden",
+  { message: Schema.String },
+  { httpApiStatus: 403 },
+) {}
+
 const ConnectionNotFound = ConnectionNotFoundError.annotate({
   httpApiStatus: 404,
 });
@@ -199,6 +205,7 @@ export const ConnectionsApi = HttpApiGroup.make("connections")
       error: [
         InternalError,
         IntegrationNotFound,
+        CredentialForbidden,
         CredentialProviderNotRegistered,
         InvalidConnectionInput,
       ],

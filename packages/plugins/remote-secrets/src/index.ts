@@ -44,10 +44,18 @@ const makeRemoteProvider = (config: RemoteSecretsPluginConfig): CredentialProvid
       const token = config.callerToken();
       if (!token) return yield* fail(operation, "no caller token");
       const client = yield* HttpClient.HttpClient;
-      return yield* client.execute(HttpClientRequest.bearerToken(request, token)).pipe(
+      const response = yield* client.execute(HttpClientRequest.bearerToken(request, token)).pipe(
         Effect.timeout(REQUEST_TIMEOUT),
         Effect.mapError((cause) => fail(operation, cause)),
       );
+      if (response.status === 403) {
+        return yield* new StorageError({
+          message: "Credential store denied access",
+          cause: response.status,
+          credentialForbidden: true,
+        });
+      }
+      return response;
     }).pipe(Effect.provide(httpClientLayer));
 
   const get = (id: ProviderItemId) =>
