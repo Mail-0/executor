@@ -97,3 +97,16 @@ test("POST /executions runs code in the QuickJS sandbox", async () => {
   expect(body.text).toBe("42");
   expect(body.isError).toBe(false);
 });
+
+test("POST /executions accepts per-call header context and rejects malformed keys", async () => {
+  const run = (headerContext: Record<string, string>) =>
+    handler(
+      new Request("http://localhost/api/executions", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ code: "export default 1", headerContext }),
+      }),
+    );
+  expect((await run({ identity: "+15550001111" })).status).toBe(200);
+  expect((await run({ "not-a-name": "x" })).status).toBe(400);
+});

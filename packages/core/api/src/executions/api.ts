@@ -24,6 +24,17 @@ const ExecuteRequest = Schema.Struct({
    * ordinary codemode and nothing changes.
    */
   artifactId: Schema.optional(Schema.String),
+  /**
+   * Per-call values for `{{name}}` placeholders in source headers, the HTTP
+   * twin of the MCP host's `_meta["executor/header-context"]`. Lets a caller
+   * that runs an approved call here still send who it is acting for.
+   */
+  headerContext: Schema.optional(
+    Schema.Record(
+      Schema.String.check(Schema.isPattern(/^[A-Za-z_][A-Za-z0-9_]*$/)),
+      Schema.String.check(Schema.isMaxLength(1024)),
+    ),
+  ),
 });
 
 const CompletedResult = Schema.Struct({
