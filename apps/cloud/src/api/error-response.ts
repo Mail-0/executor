@@ -1,7 +1,7 @@
 import { Cause, Data, Effect, Predicate, Result } from "effect";
 import { HttpServerRespondable, HttpServerResponse } from "effect/unstable/http";
 
-import { captureCause, captureCauseEffect } from "../observability";
+import { captureCauseEffect } from "../observability";
 
 // Implements `Respondable` so the framework's default cause→response
 // pipeline (`HttpServerRespondable.toResponseOrElse`) renders this as the
@@ -51,21 +51,6 @@ const toHttpResponseError = (error: unknown): HttpResponseError => {
 };
 
 export const isServerError = (error: unknown): boolean => toHttpResponseError(error).status >= 500;
-
-export const toErrorResponse = (error: unknown): Response => {
-  const mapped = toHttpResponseError(error);
-  if (mapped.status >= 500) captureCause(mapped);
-  return Response.json({ error: mapped.message, code: mapped.code }, { status: mapped.status });
-};
-
-export const toErrorServerResponse = (error: unknown): HttpServerResponse.HttpServerResponse => {
-  const mapped = toHttpResponseError(error);
-  if (mapped.status >= 500) captureCause(mapped);
-  return HttpServerResponse.jsonUnsafe(
-    { error: mapped.message, code: mapped.code },
-    { status: mapped.status },
-  );
-};
 
 export const toErrorServerResponseEffect = (
   error: unknown,
