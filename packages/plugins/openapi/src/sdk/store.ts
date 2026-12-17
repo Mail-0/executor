@@ -1,4 +1,4 @@
-import { Effect, Option, Predicate, Schema } from "effect";
+import { Effect, Option, Schema } from "effect";
 
 import {
   type PluginStorageEntry,
@@ -159,10 +159,18 @@ export const makeDefaultOpenapiStore = ({ pluginStorage, blobs }: StorageDeps): 
   const removeOperations = (integration: string) =>
     Effect.gen(function* () {
       const rows = yield* listRows(integration);
-      yield* pluginStorage.removeMany({
-        owner: STORE_OWNER,
-        entries: rows.map((row) => ({ collection: OPERATION_COLLECTION, key: row.key })),
-      });
+      const byOwner = new Map<
+        "org" | "user",
+        Array<{ readonly collection: string; readonly key: string }>
+      >();
+      for (const row of rows) {
+        const list = byOwner.get(row.owner) ?? [];
+        list.push({ collection: OPERATION_COLLECTION, key: row.key });
+        byOwner.set(row.owner, list);
+      }
+      for (const [owner, entries] of byOwner) {
+        yield* pluginStorage.removeMany({ owner, entries });
+      }
     });
 
   const appendOperations = (integration: string, operations: readonly StoredOperation[]) =>
@@ -186,13 +194,31 @@ export const makeDefaultOpenapiStore = ({ pluginStorage, blobs }: StorageDeps): 
 
     getOperation: (integration, toolName) =>
       Effect.gen(function* () {
+        const key = operationKey(integration, toolName);
+        const legacyKey = legacyOperationKey(integration, toolName);
+        const hasLegacyKey = legacyKey.length <= 255;
+
+        const orgRow = yield* pluginStorage.getForOwner({
+          owner: STORE_OWNER,
+          collection: OPERATION_COLLECTION,
+          key,
+        });
+        if (orgRow) return rowToOperation(orgRow);
+        if (hasLegacyKey) {
+          const orgLegacyRow = yield* pluginStorage.getForOwner({
+            owner: STORE_OWNER,
+            collection: OPERATION_COLLECTION,
+            key: legacyKey,
+          });
+          if (orgLegacyRow) return rowToOperation(orgLegacyRow);
+        }
+
         const row = yield* pluginStorage.get({
           collection: OPERATION_COLLECTION,
-          key: operationKey(integration, toolName),
+          key,
         });
         if (row) return rowToOperation(row);
-        const legacyKey = legacyOperationKey(integration, toolName);
-        if (legacyKey.length > 255) return null;
+        if (!hasLegacyKey) return null;
         const legacyRow = yield* pluginStorage.get({
           collection: OPERATION_COLLECTION,
           key: legacyKey,
@@ -202,7 +228,24 @@ export const makeDefaultOpenapiStore = ({ pluginStorage, blobs }: StorageDeps): 
 
     listOperations: (integration) =>
       listRows(integration).pipe(
-        Effect.map((rows) => rows.map(rowToOperation).filter(Predicate.isNotNull)),
+        Effect.map((rows) => {
+          const byToolName = new Map<
+            string,
+            { readonly rank: number; readonly op: StoredOperation }
+          >();
+          for (const row of rows) {
+            const op = rowToOperation(row);
+            if (!op) continue;
+            const rank =
+              (row.owner === STORE_OWNER ? 0 : 2) +
+              (row.key === operationKey(integration, op.toolName) ? 0 : 1);
+            const existing = byToolName.get(op.toolName);
+            if (!existing || rank < existing.rank) {
+              byToolName.set(op.toolName, { rank, op });
+            }
+          }
+          return [...byToolName.values()].map((entry) => entry.op);
+        }),
       ),
 
     removeOperations,
