@@ -195,25 +195,30 @@ export const makeDefaultOpenapiStore = ({ pluginStorage, blobs }: StorageDeps): 
     getOperation: (integration, toolName) =>
       Effect.gen(function* () {
         const key = operationKey(integration, toolName);
+        const legacyKey = legacyOperationKey(integration, toolName);
+        const hasLegacyKey = legacyKey.length <= 255;
+
         const orgRow = yield* pluginStorage.getForOwner({
           owner: STORE_OWNER,
           collection: OPERATION_COLLECTION,
           key,
         });
         if (orgRow) return rowToOperation(orgRow);
+        if (hasLegacyKey) {
+          const orgLegacyRow = yield* pluginStorage.getForOwner({
+            owner: STORE_OWNER,
+            collection: OPERATION_COLLECTION,
+            key: legacyKey,
+          });
+          if (orgLegacyRow) return rowToOperation(orgLegacyRow);
+        }
+
         const row = yield* pluginStorage.get({
           collection: OPERATION_COLLECTION,
           key,
         });
         if (row) return rowToOperation(row);
-        const legacyKey = legacyOperationKey(integration, toolName);
-        if (legacyKey.length > 255) return null;
-        const orgLegacyRow = yield* pluginStorage.getForOwner({
-          owner: STORE_OWNER,
-          collection: OPERATION_COLLECTION,
-          key: legacyKey,
-        });
-        if (orgLegacyRow) return rowToOperation(orgLegacyRow);
+        if (!hasLegacyKey) return null;
         const legacyRow = yield* pluginStorage.get({
           collection: OPERATION_COLLECTION,
           key: legacyKey,
@@ -226,14 +231,17 @@ export const makeDefaultOpenapiStore = ({ pluginStorage, blobs }: StorageDeps): 
         Effect.map((rows) => {
           const byToolName = new Map<
             string,
-            { readonly owner: "org" | "user"; readonly op: StoredOperation }
+            { readonly rank: number; readonly op: StoredOperation }
           >();
           for (const row of rows) {
             const op = rowToOperation(row);
             if (!op) continue;
+            const rank =
+              (row.owner === STORE_OWNER ? 0 : 2) +
+              (row.key === operationKey(integration, op.toolName) ? 0 : 1);
             const existing = byToolName.get(op.toolName);
-            if (!existing || (existing.owner !== STORE_OWNER && row.owner === STORE_OWNER)) {
-              byToolName.set(op.toolName, { owner: row.owner, op });
+            if (!existing || rank < existing.rank) {
+              byToolName.set(op.toolName, { rank, op });
             }
           }
           return [...byToolName.values()].map((entry) => entry.op);
