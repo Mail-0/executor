@@ -104,7 +104,8 @@ export const DevicePage = () => {
         {phase === "ready" && (
           <>
             <p className="text-xs text-muted-foreground">
-              Client: Executor CLI. This device will be able to act as your account.
+              Only approve a login you started yourself. Check that the code above matches the one
+              shown when you started the login. This device will be able to act as your account.
             </p>
             {error && <p className="text-sm text-destructive">{error}</p>}
             <div className="flex gap-3">

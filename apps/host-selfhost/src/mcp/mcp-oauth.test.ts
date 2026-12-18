@@ -214,7 +214,7 @@ test("MCP OAuth opaque-bearer flow authenticates /mcp end-to-end", async () => {
   expect(init.headers.get("mcp-session-id")).not.toBe(null);
 });
 
-test("device approval shows the registered CLI identity for a pending request", async () => {
+test("device authorization accepts only the configured client ID", async () => {
   const cookie = await signUp("device@env.test");
   const deviceCode = (clientId: string) =>
     handler(
