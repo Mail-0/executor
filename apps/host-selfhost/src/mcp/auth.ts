@@ -156,7 +156,9 @@ export const selfHostMcpAuth: Layer.Layer<McpAuthProvider, never, BetterAuth | I
       const { auth, organizationId, organizationName, organizationSlug } = yield* BetterAuth;
       const fallback = yield* IdentityProvider;
 
+      const context = yield* Effect.promise(() => auth.$context);
       const asMetadata = oauthProviderAuthServerMetadata(auth);
+      const handleAsMetadata = (request: Request) => Effect.promise(() => asMetadata(request));
       const prMetadata = (request: Request) =>
         auth.handler(new Request(new URL(PROTECTED_RESOURCE_METADATA_PATH, request.url), request));
 
@@ -191,12 +193,13 @@ export const selfHostMcpAuth: Layer.Layer<McpAuthProvider, never, BetterAuth | I
         },
         {
           path: AUTHORIZATION_SERVER_METADATA_PATH,
-          handler: (request) => Effect.promise(() => asMetadata(request)),
+          handler: handleAsMetadata,
+        },
+        {
+          path: `${AUTHORIZATION_SERVER_METADATA_PATH}${context.options.basePath}`,
+          handler: handleAsMetadata,
         },
       ];
-
-      // Resolved once; `internalAdapter.findUserById` enriches an OAuth userId.
-      const context = yield* Effect.promise(() => auth.$context);
 
       /** Enrich a bare OAuth `userId` into the full provider-neutral principal. */
       const principalFromUserId = (userId: string): Effect.Effect<Principal | null> =>
