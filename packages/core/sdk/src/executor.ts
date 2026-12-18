@@ -2076,9 +2076,12 @@ export const createExecutor = <const TPlugins extends readonly AnyPlugin[] = rea
     // single-secret connection yields `{ token: <value> }`; an apiKey method with
     // two distinct inputs yields one entry per variable. OAuth connections refresh
     // first (always single-input → `{ token: <access> }`).
-    const resolveConnectionValues = (
+    const readConnectionValues = (
       row: ConnectionRow,
-    ): Effect.Effect<Record<string, string | null>, StorageFailure | CredentialResolutionError> =>
+    ): Effect.Effect<
+      Record<string, string | null>,
+      StorageFailure | CredentialResolutionError | CredentialProviderNotRegisteredError
+    > =>
       Effect.gen(function* () {
         const provider = credentialProviders.get(row.provider);
         if (!provider) {
@@ -2098,9 +2101,10 @@ export const createExecutor = <const TPlugins extends readonly AnyPlugin[] = rea
           out[variable] = yield* provider.get(ProviderItemId.make(itemId));
         }
         return out;
-      }).pipe(
-        // CredentialProviderNotRegisteredError is part of CredentialResolution
-        // for ctx.connections.resolveValue's StorageFailure channel — fold it.
+      });
+
+    const resolveConnectionValues = (row: ConnectionRow) =>
+      readConnectionValues(row).pipe(
         Effect.catchTag("CredentialProviderNotRegisteredError", (err) =>
           Effect.fail(
             new StorageError({
@@ -3376,12 +3380,27 @@ export const createExecutor = <const TPlugins extends readonly AnyPlugin[] = rea
             detail: failure.message,
           };
 
+    const resolveConnectionValuesForHealth = (row: ConnectionRow) =>
+      readConnectionValues(row).pipe(
+        Effect.catchTag("CredentialProviderNotRegisteredError", (err) =>
+          Effect.fail(
+            new CredentialResolutionError({
+              owner: row.owner as Owner,
+              integration: IntegrationSlug.make(row.integration),
+              name: ConnectionName.make(row.name),
+              message: `Credential provider "${err.provider}" is not registered. Reconnect this connection.`,
+              reauthRequired: true,
+            }),
+          ),
+        ),
+      );
+
     // Genuine storage failures propagate: an infra blip must fail the request,
     // not persist as a "degraded" verdict on the connection.
     const oauthCredentialHealthWithoutProbe = (
       row: ConnectionRow,
     ): Effect.Effect<HealthCheckResult, StorageFailure> =>
-      resolveConnectionValues(row).pipe(
+      resolveConnectionValuesForHealth(row).pipe(
         Effect.as({
           status: "healthy" as const,
           checkedAt: Date.now(),
@@ -3490,7 +3509,7 @@ export const createExecutor = <const TPlugins extends readonly AnyPlugin[] = rea
         }
 
         const result = yield* Effect.gen(function* () {
-          const values = yield* resolveConnectionValues(connectionRow);
+          const values = yield* resolveConnectionValuesForHealth(connectionRow);
           const record = rowToIntegrationRecord(
             integrationRow,
             describeAuthMethodsForRow(integrationRow),

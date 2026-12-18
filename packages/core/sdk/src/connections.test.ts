@@ -11,9 +11,10 @@ import {
   ToolName,
 } from "./ids";
 import { createExecutor } from "./executor";
+import { StorageError } from "./fuma-runtime";
 import { definePlugin } from "./plugin";
 import type { CredentialProvider } from "./provider";
-import { makeTestConfig, makeTestExecutor } from "./testing";
+import { makeTestConfig, makeTestExecutor, makeTestWorkspaceHarness } from "./testing";
 
 // removed: v1 connection-refresh lifecycle, ConnectionProvider.refresh,
 // SecretProvider, accessToken token-refresh + in-flight dedup tests — the v2
@@ -680,6 +681,64 @@ describe("tool catalog sync safety", () => {
 });
 
 describe("connections.checkHealth", () => {
+  const ref = { owner: "org", integration: INTEG, name: ConnectionName.make("main") } as const;
+  const healthPlugin = {
+    ...demoPlugin,
+    checkHealth: () => Effect.succeed({ status: "healthy" as const, checkedAt: Date.now() }),
+  };
+
+  it.effect.each(["declared probe", "OAuth without a probe"] as const)(
+    "records expired for an unregistered saved credential provider (%s)",
+    (mode) =>
+      Effect.gen(function* () {
+        const { config, executor } = yield* makeTestWorkspaceHarness({
+          plugins: [healthPlugin] as const,
+        });
+        yield* executor.demo.seed();
+        yield* executor.connections.create({ ...ref, template: TEMPLATE, value: "secret-token" });
+        if (mode === "declared probe") {
+          yield* executor.integrations.healthCheck.set(INTEG, { operation: "list" });
+        }
+        yield* Effect.promise(() =>
+          config.db.updateMany("connection", {
+            where: (b) => b.and(b("integration", "=", String(INTEG)), b("name", "=", "main")),
+            set: {
+              provider: "file",
+              ...(mode === "OAuth without a probe" ? { oauth_client: "oauth-client" } : {}),
+            },
+          }),
+        );
+
+        const result = yield* executor.connections.checkHealth(ref);
+
+        expect(result).toMatchObject({
+          status: "expired",
+          detail: 'Credential provider "file" is not registered. Reconnect this connection.',
+        });
+        const saved = yield* executor.connections.get(ref);
+        expect(saved?.lastHealth).toEqual(result);
+      }),
+  );
+
+  it.effect("propagates a registered provider's storage failure", () =>
+    Effect.gen(function* () {
+      const outage = new StorageError({ message: "Store unavailable", cause: undefined });
+      const provider = { ...memoryProvider(), get: () => Effect.fail(outage) };
+      const executor = yield* makeTestExecutor({
+        plugins: [{ ...healthPlugin, credentialProviders: [provider] }] as const,
+      });
+      yield* executor.demo.seed();
+      yield* executor.integrations.healthCheck.set(INTEG, { operation: "list" });
+      yield* executor.connections.create({ ...ref, template: TEMPLATE, value: "secret-token" });
+
+      const error = yield* Effect.flip(executor.connections.checkHealth(ref));
+
+      expect(error).toBe(outage);
+      const saved = yield* executor.connections.get(ref);
+      expect(saved?.lastHealth).toBeNull();
+    }),
+  );
+
   it.effect("keeps API-key connections without a probe unknown", () =>
     Effect.gen(function* () {
       const executor = yield* setup();
