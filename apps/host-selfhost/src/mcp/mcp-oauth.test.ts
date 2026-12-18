@@ -22,17 +22,16 @@ test("serves OAuth Authorization Server metadata at the origin root", async () =
   expect(res.status).toBe(200);
   const body = (await res.json()) as Record<string, unknown>;
   expect(body.issuer).toBeDefined();
-  // mcp() advertises its DCR + authorize + token endpoints under /api/auth/mcp.
-  expect(String(body.authorization_endpoint)).toContain("/api/auth/mcp/authorize");
-  expect(String(body.token_endpoint)).toContain("/api/auth/mcp/token");
-  expect(String(body.registration_endpoint)).toContain("/api/auth/mcp/register");
+  expect(String(body.authorization_endpoint)).toContain("/api/auth/oauth2/authorize");
+  expect(String(body.token_endpoint)).toContain("/api/auth/oauth2/token");
+  expect(String(body.registration_endpoint)).toContain("/api/auth/oauth2/register");
 });
 
 test("serves OAuth Protected Resource metadata at the origin root", async () => {
   const res = await handler(new Request(`${BASE}/.well-known/oauth-protected-resource`));
   expect(res.status).toBe(200);
   const body = (await res.json()) as Record<string, unknown>;
-  expect(body.resource).toBeDefined();
+  expect(body.resource).toBe(`${BASE}/mcp`);
   expect(Array.isArray(body.authorization_servers)).toBe(true);
 });
 
@@ -122,13 +121,13 @@ test("MCP OAuth opaque-bearer flow authenticates /mcp end-to-end", async () => {
       }),
     }),
   );
-  expect([200, 201]).toContain(reg.status);
+  expect([200, 201], await reg.clone().text()).toContain(reg.status);
   const clientId = String((await json(reg)).client_id);
 
   // 2. PKCE authorize with the signed-in session cookie. Self-host forces an
   // approval screen (prompt=consent injected by the serving layer), so authorize
   // does NOT redirect straight to the client callback — it redirects to the
-  // relative /mcp-consent page carrying a consent_code. A real client's browser
+  // relative /mcp-consent page carrying a signed query. A real client's browser
   // lands there and the user clicks Allow; we drive that POST directly.
   const verifier = b64url(crypto.getRandomValues(new Uint8Array(32)));
   const challengeBytes = new Uint8Array(
@@ -143,6 +142,7 @@ test("MCP OAuth opaque-bearer flow authenticates /mcp end-to-end", async () => {
     code_challenge: codeChallenge,
     code_challenge_method: "S256",
     scope: "openid",
+    resource: `${BASE}/mcp/toolkits/deploy`,
   }).toString();
   const authorize = await handler(
     new Request(authorizeUrl, { headers: { cookie }, redirect: "manual" }),
@@ -151,20 +151,22 @@ test("MCP OAuth opaque-bearer flow authenticates /mcp end-to-end", async () => {
   // Resolve against BASE — the consent redirect is a relative app path.
   const consentRedirect = new URL(authorize.headers.get("location") ?? "", BASE);
   expect(consentRedirect.pathname).toBe("/mcp-consent");
-  const consentCode = consentRedirect.searchParams.get("consent_code") ?? "";
-  expect(consentCode).not.toBe("");
+  expect(consentRedirect.searchParams.get("sig")).toBeTruthy();
+  expect(consentRedirect.searchParams.get("client_name")).toBe("test-client");
+  expect(consentRedirect.searchParams.get("resource")).toBe(`${BASE}/mcp`);
+  consentRedirect.searchParams.delete("client_name");
 
   // 2b. Approve on the consent screen — the same POST the /mcp-consent page makes.
-  // It returns { redirectURI } back to the client's callback carrying the code.
+  // It returns the client's callback URL carrying the code.
   const consent = await handler(
     new Request(`${BASE}/api/auth/oauth2/consent`, {
       method: "POST",
       headers: { "content-type": "application/json", cookie },
-      body: JSON.stringify({ accept: true, consent_code: consentCode }),
+      body: JSON.stringify({ accept: true, oauth_query: consentRedirect.searchParams.toString() }),
     }),
   );
   expect(consent.status).toBe(200);
-  const redirectURI = String((await json(consent)).redirectURI ?? "");
+  const redirectURI = String((await json(consent)).url ?? "");
   const code = new URL(redirectURI).searchParams.get("code") ?? "";
   expect(code).not.toBe("");
 
@@ -179,6 +181,7 @@ test("MCP OAuth opaque-bearer flow authenticates /mcp end-to-end", async () => {
         redirect_uri: "http://localhost:9999/callback",
         client_id: clientId,
         code_verifier: verifier,
+        resource: `${BASE}/mcp/toolkits/deploy`,
       }).toString(),
     }),
   );
@@ -209,4 +212,28 @@ test("MCP OAuth opaque-bearer flow authenticates /mcp end-to-end", async () => {
   );
   expect(init.status).toBe(200);
   expect(init.headers.get("mcp-session-id")).not.toBe(null);
+});
+
+test("device authorization accepts only the configured client ID", async () => {
+  const cookie = await signUp("device@env.test");
+  const deviceCode = (clientId: string) =>
+    handler(
+      new Request(`${BASE}/api/auth/device/code`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ client_id: clientId }),
+      }),
+    );
+  const unknownClient = await deviceCode("other-cli");
+  expect(unknownClient.status).toBe(400);
+  const grant = await deviceCode("executor-cli");
+  expect(grant.status, await grant.clone().text()).toBe(200);
+  const userCode = String((await json(grant)).user_code);
+  const pending = await handler(
+    new Request(`${BASE}/api/auth/device?user_code=${encodeURIComponent(userCode)}`, {
+      headers: { cookie },
+    }),
+  );
+  expect(pending.status).toBe(200);
+  expect(await json(pending)).toMatchObject({ client_id: "executor-cli", status: "pending" });
 });

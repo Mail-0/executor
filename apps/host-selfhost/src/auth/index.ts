@@ -8,6 +8,7 @@ import { BetterAuth, buildBetterAuth, type BetterAuthHandle } from "./better-aut
 import { betterAuthIdentityLayer } from "./identity";
 import { consentRedirectClientId, withClientName, withForcedMcpConsent } from "./force-mcp-consent";
 import { rewriteInvalidOrigin } from "./invalid-origin-help";
+import { normalizeMcpOAuthRequest } from "./mcp-oauth-request";
 
 export { BetterAuth, buildBetterAuth, type BetterAuthHandle } from "./better-auth";
 export { betterAuthIdentityLayer } from "./identity";
@@ -48,7 +49,7 @@ export const resolveAuthProviders = async (
   const lookupClientName = async (clientId: string): Promise<string | null> => {
     const ctx = await betterAuth.auth.$context;
     const app = await ctx.adapter.findOne<{ name?: string | null }>({
-      model: "oauthApplication",
+      model: "oauthClient",
       where: [{ field: "clientId", value: clientId }],
     });
     return app?.name ?? null;
@@ -60,7 +61,9 @@ export const resolveAuthProviders = async (
   // resulting consent redirect with the registered client name.
   const config = loadConfig();
   const authHandler = async (request: Request): Promise<Response> => {
-    const response = await betterAuth.handler(withForcedMcpConsent(request));
+    const response = await betterAuth.handler(
+      withForcedMcpConsent(await normalizeMcpOAuthRequest(request, config.webBaseUrl)),
+    );
     // Turn Better Auth's bare 403 "Invalid origin" into a setup instruction —
     // on a fresh deploy it almost always means the public URL needs configuring.
     const friendlier = await rewriteInvalidOrigin(request, response, config.webBaseUrl);

@@ -94,6 +94,16 @@
     "typescript": "^5.9.3",
     "vitest": "catalog:"
   },
+  "overrides": {
+    "@modelcontextprotocol/sdk": "1.32.0",
+    "@opentelemetry/exporter-trace-otlp-http": "0.214.0",
+    "cross-spawn": "7.1.1",
+    "proxy-addr": "2.0.8",
+    "seroval": "1.9.1",
+    "shell-quote": "1.11.0",
+    "tar": "7.5.24",
+    "tinypool": "2.1.2"
+  },
   "packageManager": "bun@1.3.11",
   "catalog": {
     "effect": "4.0.0-beta.59",
@@ -115,11 +125,11 @@
     "@vitest/spy": "^4.1.5",
     "@vitest/utils": "^4.1.5",
     "vitest": "^4.1.5",
-    "vite": "^8.0.0",
+    "vite": "8.1.7",
     "@vitejs/plugin-react": "^6.0.1",
     "@tailwindcss/vite": "^4.2.2",
     "@tanstack/react-router": "^1.168.10",
-    "@tanstack/react-start": "^1.167.16",
+    "@tanstack/react-start": "1.168.60",
     "react": "^19.1.0",
     "react-dom": "^19.1.0",
     "@types/react": "^19.1.0",
@@ -134,7 +144,7 @@
   "patchedDependencies": {
     "@1password/sdk-core@0.4.1-beta.1": "patches/@1password%2Fsdk-core@0.4.1-beta.1.patch",
     "postgres@3.4.9": "patches/postgres@3.4.9.patch",
-    "@cloudflare/vite-plugin@1.31.2": "patches/@cloudflare%2Fvite-plugin@1.31.2.patch",
+    "@cloudflare/vite-plugin@1.72.3": "patches/@cloudflare%2Fvite-plugin@1.72.3.patch",
     "agents@0.17.3": "patches/agents@0.17.3.patch",
     "libsql@0.5.29": "patches/libsql@0.5.29.patch",
     "@electric-sql/pglite-socket@0.1.4": "patches/@electric-sql%2Fpglite-socket@0.1.4.patch"

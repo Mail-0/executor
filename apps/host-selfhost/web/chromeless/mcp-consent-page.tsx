@@ -4,14 +4,14 @@ import { Button } from "@executor-js/react/components/button";
 
 // ---------------------------------------------------------------------------
 // MCP OAuth consent. Better Auth's mcp() plugin redirects /authorize here
-// (consentPage) with ?consent_code&client_id&scope once the user is signed in;
+// (consentPage) with a signed authorization query once the user is signed in;
 // the self-host serving layer forces it for every client (see
 // src/auth/force-mcp-consent) and enriches it with the registered client_name
 // (src/auth/index). We show the requesting client + scopes and require an
 // explicit Allow/Deny — without this the server would auto-consent, so any
 // authorize link clicked by a logged-in user would silently mint a token for
 // whoever crafted it. On a decision we POST /api/auth/oauth2/consent and follow
-// the returned redirectURI (back to the client's callback with a code, or with
+// the returned URL (back to the client's callback with a code, or with
 // an access_denied error). Rendered directly by routes/__root.tsx (a static
 // import, not a lazy route — so it can't hit Vite's dynamic-import dep flake),
 // chromeless inside the auth gate. No throws (result drives state).
@@ -26,7 +26,13 @@ const SCOPE_LABELS: Record<string, string> = {
 
 export const McpConsentPage = () => {
   const params = new URLSearchParams(globalThis.window?.location.search ?? "");
-  const consentCode = params.get("consent_code") ?? "";
+  const signedParameterNames = new Set(params.getAll("ba_param"));
+  const oauthQuery =
+    params.has("sig") && signedParameterNames.size > 0
+      ? new URLSearchParams(
+          [...params].filter(([key]) => key === "sig" || signedParameterNames.has(key)),
+        ).toString()
+      : "";
   const clientId = params.get("client_id") ?? "";
   // The name the client gave at registration (e.g. "Codex"). Self-declared, so
   // it's shown as a label, not a trust signal — hence the id + warning below.
@@ -42,7 +48,7 @@ export const McpConsentPage = () => {
       method: "POST",
       headers: { "content-type": "application/json" },
       credentials: "include",
-      body: JSON.stringify({ accept, consent_code: consentCode }),
+      body: JSON.stringify({ accept, oauth_query: oauthQuery }),
     });
     if (!res.ok) {
       setBusy(null);
@@ -51,9 +57,10 @@ export const McpConsentPage = () => {
       );
       return;
     }
-    const body = (await res.json()) as { redirectURI?: string };
-    if (body.redirectURI) {
-      globalThis.location.href = body.redirectURI;
+    const body = (await res.json()) as { url?: string };
+    const redirect = typeof body.url === "string" ? URL.parse(body.url) : null;
+    if (redirect && (redirect.protocol === "https:" || redirect.protocol === "http:")) {
+      globalThis.location.href = redirect.href;
       return;
     }
     setBusy(null);
@@ -127,7 +134,7 @@ export const McpConsentPage = () => {
             id="mcp-consent-allow"
             type="button"
             className="flex-1"
-            disabled={busy !== null || !consentCode}
+            disabled={busy !== null || !oauthQuery}
             onClick={() => void decide(true)}
           >
             {busy === "allow" ? "Allowing…" : "Allow"}

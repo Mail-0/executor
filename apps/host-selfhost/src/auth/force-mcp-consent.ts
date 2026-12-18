@@ -1,12 +1,7 @@
 // Force a human approval screen on every MCP OAuth connection.
 //
-// Better Auth's MCP authorize endpoint only shows the consent page when the
-// request carries `prompt=consent` (it otherwise auto-issues an authorization
-// code — see better-auth/plugins/mcp/authorize). MCP clients don't send that,
-// so a connecting client would be granted a token with no human approval. This
-// wraps Better Auth's web handler and adds `consent` to the `prompt` of every
-// `GET /api/auth/mcp/authorize`, so — paired with `oidcConfig.consentPage` —
-// every connect is gated on the `/oauth/consent` approval screen.
+// The OAuth provider can reuse an existing grant. Require `prompt=consent`
+// so even returning clients see the `/mcp-consent` approval screen.
 //
 // Pure + Effect-free; the wrapper is a plain Request -> Request transform so it
 // composes with whatever serves the Better Auth handler (prod + vite dev both
@@ -29,7 +24,8 @@ export const promptWithConsent = (prompt: string | null): string => {
 export const withForcedMcpConsent = (request: Request): Request => {
   if (request.method !== "GET") return request;
   const url = new URL(request.url);
-  if (url.pathname !== AUTHORIZE_PATH) return request;
+  if (url.pathname !== AUTHORIZE_PATH && url.pathname !== "/api/auth/oauth2/authorize")
+    return request;
   const prompt = url.searchParams.get("prompt");
   if (prompt && prompt.split(/\s+/).includes("consent")) return request;
   url.searchParams.set("prompt", promptWithConsent(prompt));
