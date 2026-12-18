@@ -43,12 +43,10 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-bun-1.3.11-
 
-      # No prebuilt better-sqlite3 binary matches this runner, so `bun install`
-      # builds it from source via node-gyp, whose undici needs Node 22.10+
-      # (webidl.markAsUncloneable). Pin the same runtime the CI jobs use.
+      # Wrangler requires Node 22.19 or newer.
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: ">=22.19.0 <23"
 
       - run: bun install --frozen-lockfile
 
