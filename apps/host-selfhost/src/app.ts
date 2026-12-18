@@ -12,6 +12,7 @@ import {
 import { runSqliteDataMigrations } from "@executor-js/sdk";
 
 import { resolveAuthProviders } from "./auth";
+import { DEVICE_LOGIN_CLIENT_ID } from "./auth/device-client";
 import { selfHostDataMigrations } from "./db/data-migrations";
 import { makeSelfHostAdminApiLayer } from "./admin/handlers";
 import { makeSelfHostAdminUsersApiLayer } from "./admin/admin-users-api";
@@ -91,7 +92,7 @@ export const makeSelfHostApp = async (options: MakeSelfHostAppOptions = {}) => {
           provider: "better-auth",
           deviceAuthorizationEndpoint: `${config.webBaseUrl}/api/auth/device/code`,
           tokenEndpoint: `${config.webBaseUrl}/api/auth/device/token`,
-          clientId: "executor-cli",
+          clientId: DEVICE_LOGIN_CLIENT_ID,
           requestFormat: "json",
         }),
         { headers: { "content-type": "application/json" } },

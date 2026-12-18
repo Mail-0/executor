@@ -1,5 +1,5 @@
 import { Effect, Layer } from "effect";
-import { oAuthDiscoveryMetadata, oAuthProtectedResourceMetadata } from "better-auth/plugins";
+import { oauthProviderAuthServerMetadata } from "@better-auth/oauth-provider";
 
 import { IdentityProvider } from "@executor-js/api/server";
 import {
@@ -11,7 +11,7 @@ import {
   type Principal,
 } from "@executor-js/host-mcp";
 
-import { BetterAuth } from "../auth/better-auth";
+import { BetterAuth, canonicalMcpResource } from "../auth/better-auth";
 import { MCP_ORIGINAL_PATH_HEADER, mcpResourcePathFromOriginalPath } from "./org-path";
 
 // ---------------------------------------------------------------------------
@@ -38,11 +38,7 @@ import { MCP_ORIGINAL_PATH_HEADER, mcpResourcePathFromOriginalPath } from "./org
 //
 //  3. `authenticate(request)` resolving an MCP principal as a typed AuthOutcome,
 //     trying two credential shapes in order:
-//       a. The mcp() OAuth opaque bearer (getMcpSession) — ONLY when an
-//          `Authorization: Bearer …` header is present (avoids a getMcpSession
-//          round-trip on every cookie request). getMcpSession does NOT validate
-//          `accessTokenExpiresAt`, so we ENFORCE expiry ourselves before
-//          accepting it, then enrich the bare {userId} into a full principal.
+//       a. The OAuth provider's active bearer for the canonical MCP resource.
 //       b. The existing IdentityProvider path (session cookie / bearer-session /
 //          x-api-key) — preserves API-key Bearer access for the API + MCP.
 //     Anything that fails or yields nothing collapses to `Unauthorized`; the
@@ -138,8 +134,9 @@ const toolkitProtectedResourceMetadata = (
   response: Response,
   baseURL: string | undefined,
 ): Effect.Effect<Response> => {
-  const toolkitSlug = toolkitSlugFromRequest(request);
-  if (!toolkitSlug) return Effect.succeed(response);
+  if (!response.ok || (!originalOrgScopedPathFor(request) && !toolkitSlugFromRequest(request))) {
+    return Effect.succeed(response);
+  }
   return Effect.promise(async () => {
     const body = (await response.json()) as Record<string, unknown>;
     const headers = new Headers(response.headers);
@@ -159,8 +156,9 @@ export const selfHostMcpAuth: Layer.Layer<McpAuthProvider, never, BetterAuth | I
       const { auth, organizationId, organizationName, organizationSlug } = yield* BetterAuth;
       const fallback = yield* IdentityProvider;
 
-      const asMetadata = oAuthDiscoveryMetadata(auth);
-      const prMetadata = oAuthProtectedResourceMetadata(auth);
+      const asMetadata = oauthProviderAuthServerMetadata(auth);
+      const prMetadata = (request: Request) =>
+        auth.handler(new Request(new URL(PROTECTED_RESOURCE_METADATA_PATH, request.url), request));
 
       const baseURL = auth.options.baseURL;
       const resourceMetadataUrl = (request: Request): string =>
@@ -219,17 +217,18 @@ export const selfHostMcpAuth: Layer.Layer<McpAuthProvider, never, BetterAuth | I
           } satisfies Principal;
         });
 
-      /** (a) The mcp() OAuth opaque bearer, with self-enforced expiry. */
       const authenticateOAuthBearer = (request: Request): Effect.Effect<Principal | null> =>
         Effect.gen(function* () {
-          const session = yield* Effect.promise(() =>
-            auth.api.getMcpSession({ headers: request.headers }),
+          if (!baseURL) return null;
+          const claims = yield* Effect.tryPromise(() =>
+            auth.api.validateMcpAccessToken({ headers: request.headers }),
           );
-          if (!session) return null;
-          // GOTCHA: getMcpSession does NOT validate accessTokenExpiresAt — an
-          // expired token still resolves. Reject it here.
-          if (new Date(session.accessTokenExpiresAt).getTime() < Date.now()) return null;
-          return yield* principalFromUserId(session.userId);
+          if (!claims) return null;
+          const audiences = Array.isArray(claims.aud) ? claims.aud : [claims.aud];
+          if (!claims.sub || claims.cnf || !audiences.includes(canonicalMcpResource(baseURL))) {
+            return null;
+          }
+          return yield* principalFromUserId(claims.sub);
         }).pipe(Effect.orElseSucceed(() => null));
 
       /** (b) The existing cookie / bearer-session / x-api-key path. The fallback's
@@ -243,8 +242,7 @@ export const selfHostMcpAuth: Layer.Layer<McpAuthProvider, never, BetterAuth | I
         );
 
       /**
-       * Try the OAuth bearer ONLY when a Bearer header is present (no
-       * getMcpSession round-trip on cookie requests), then the cookie/api-key
+       * Try the OAuth bearer ONLY when a Bearer header is present, then the cookie/api-key
        * fallback. Self-host always pins an org, so the outcome is always
        * Authenticated or Unauthorized.
        */

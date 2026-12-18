@@ -1,0 +1,13 @@
+diff --git a/dist/index.mjs b/dist/index.mjs
+--- a/dist/index.mjs
++++ b/dist/index.mjs
+@@ -44592,7 +44592,8 @@ function toMiniflareRequest(request) {
+ 		headers: isLocalS3Request ? [...request.headers] : [["accept-encoding", "identity"], ...request.headers],
+ 		body: request.body,
+ 		duplex: "half",
+-		signal: request.signal
++		signal: request.signal,
++		credentials: "omit"
+ 	});
+ }
+ const isRolldown = "rolldownVersion" in vite;

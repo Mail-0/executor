@@ -18,7 +18,9 @@
     "routes:gen": "bun scripts/gen-routes.ts"
   },
   "dependencies": {
-    "@better-auth/api-key": "^1.6.11",
+    "@better-auth/api-key": "1.7.7",
+    "@better-auth/mcp": "1.7.7",
+    "@better-auth/oauth-provider": "1.7.7",
     "@cloudflare/worker-bundler": "0.2.1",
     "@effect/atom-react": "catalog:",
     "@effect/platform-bun": "catalog:",
@@ -40,9 +42,9 @@
     "@executor-js/sdk": "workspace:*",
     "@libsql/client": "catalog:",
     "@libsql/kysely-libsql": "catalog:",
-    "@modelcontextprotocol/sdk": "^1.29.0",
+    "@modelcontextprotocol/sdk": "^1.32.0",
     "@tanstack/react-router": "catalog:",
-    "better-auth": "^1.6.11",
+    "better-auth": "1.7.7",
     "drizzle-orm": "catalog:",
     "effect": "catalog:",
     "esbuild": "^0.27.3",

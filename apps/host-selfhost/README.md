@@ -35,6 +35,11 @@ See [`.env.example`](./.env.example) for optional settings (most importantly
 [Self-Hosting guide](../../docs/self-hosting/guide.mdx) for first-run, inviting
 people, backups, reverse-proxy setup, and upgrades.
 
+When upgrading from Better Auth 1.6, reconnect MCP OAuth clients so they
+register again and receive tokens from the new provider. Set
+`EXECUTOR_WEB_BASE_URL` to the public HTTPS origin; HTTP is supported only
+on loopback addresses.
+
 ## Develop
 
 ```bash

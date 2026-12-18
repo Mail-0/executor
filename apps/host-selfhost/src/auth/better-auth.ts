@@ -1,7 +1,9 @@
 import { betterAuth, type BetterAuthOptions } from "better-auth";
-import { APIError } from "better-auth/api";
-import { admin, bearer, deviceAuthorization, mcp, organization } from "better-auth/plugins";
+import { APIError, createAuthEndpoint } from "better-auth/api";
+import { admin, bearer, deviceAuthorization, organization } from "better-auth/plugins";
 import { apiKey } from "@better-auth/api-key";
+import { mcp } from "@better-auth/mcp";
+import { getOAuthProviderApi } from "@better-auth/oauth-provider";
 import { type Client } from "@libsql/client";
 import { LibsqlDialect, type LibsqlDialectConfig } from "@libsql/kysely-libsql";
 import { Context } from "effect";
@@ -9,6 +11,30 @@ import { Context } from "effect";
 import { loadConfig } from "../config";
 import { seedOrgAndAdmin } from "./seed";
 import { consumeInviteCode, ensureInviteCodeTable, findRedeemableCode } from "./invites";
+import { DEVICE_LOGIN_CLIENT_ID } from "./device-client";
+
+export const canonicalMcpResource = (baseURL: string): string => new URL("/mcp", baseURL).href;
+
+const mcpTokenValidation = () => ({
+  id: "executor-mcp-token-validation",
+  endpoints: {
+    validateMcpAccessToken: createAuthEndpoint(
+      {
+        method: "GET",
+        requireHeaders: true,
+        metadata: { SERVER_ONLY: true },
+      },
+      async (ctx) => {
+        const provider = ctx.context.getPlugin("oauth-provider");
+        const authorization = ctx.headers.get("authorization");
+        if (!provider || !authorization?.startsWith("Bearer ")) return null;
+        return getOAuthProviderApi(ctx, provider.options).requireActiveAccessToken(
+          authorization.slice("Bearer ".length),
+        );
+      },
+    ),
+  },
+});
 
 // The self-service signup gate: present only on the live (phase-2) auth
 // instance, so the bootstrap seed's `createUser` — which
@@ -103,12 +129,6 @@ const makeAuthOptions = (client: Client, getOrganizationId: () => string, gate?:
     // `enableSessionForAPIKeys`, presenting a key resolves to its owner's
     // session — so a key works as a Bearer token for the API + MCP endpoint.
     //
-    // `mcp()` adds the MCP OAuth Authorization Server: dynamic client
-    // registration + authorize + token under /api/auth/mcp/*, the discovery
-    // docs, and `getMcpSession` (opaque-bearer validation). It WRAPS
-    // oidcProvider — do NOT also add oidcProvider. The two root well-known docs
-    // are re-emitted by the shared envelope (MCP clients probe the origin root,
-    // not the /api/auth basePath).
     plugins: [
       // SINGLE-ORG INSTANCE, ENFORCED. `allowUserToCreateOrganization: false`
       // closes `POST /api/auth/organization/create` to every session. Left at
@@ -136,23 +156,37 @@ const makeAuthOptions = (client: Client, getOrganizationId: () => string, gate?:
       // RFC 8628 device authorization, the CLI `executor login` flow. Registers
       // /device/code + /device/token + the approval endpoints; the issued token
       // is an opaque session that `bearer()` (above) accepts as `Authorization:
-      // Bearer` on the /api/* plane. `validateClient` is left unset, so any
-      // client_id is accepted (the CLI presents "executor-cli"). `verificationUri`
-      // is the page the user opens to confirm the code — the self-host app serves
-      // it at /device (this is also the Better Auth default; pinned for clarity).
-      deviceAuthorization({ verificationUri: "/device" }),
+      // Bearer` on the /api/* plane.
+      deviceAuthorization({
+        verificationUri: "/device",
+        validateClient: (clientId) => clientId === DEVICE_LOGIN_CLIENT_ID,
+        onDeviceAuthRequest: (_clientId, scope) => {
+          if (scope?.trim()) {
+            // oxlint-disable-next-line executor/no-try-catch-or-throw -- Better Auth reports endpoint failures with APIError
+            throw new APIError("BAD_REQUEST", { error: "invalid_scope" });
+          }
+        },
+      }),
       // `consentPage` makes the MCP authorize flow redirect to a human approval
       // screen instead of auto-issuing a code — but ONLY when the request
       // carries `prompt=consent`. MCP clients don't send that, so the self-host
       // serving layer injects it on every authorize (see resolveAuthProviders'
       // force-mcp-consent shim); together they force an approval step for every
       // connecting client. The page itself is the SPA route `/mcp-consent`.
-      // `loginPage` in oidcConfig is required by the type but the mcp() plugin
-      // overrides it with the top-level one; `consentPage` is what we're after.
       mcp({
         loginPage: "/login",
-        oidcConfig: { loginPage: "/login", consentPage: "/mcp-consent" },
+        consentPage: "/mcp-consent",
+        resource: canonicalMcpResource(config.webBaseUrl),
+        disableJwtPlugin: true,
+        allowDynamicClientRegistration: true,
+        allowUnauthenticatedClientRegistration: true,
+        grantTypes: ["authorization_code", "refresh_token"],
+        schema: {
+          oauthAccessToken: { modelName: "mcpOAuthAccessToken" },
+          oauthConsent: { modelName: "mcpOAuthConsent" },
+        },
       }),
+      mcpTokenValidation(),
     ],
     databaseHooks: {
       session: {

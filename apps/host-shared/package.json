@@ -30,7 +30,7 @@
   },
   "devDependencies": {
     "@effect/vitest": "catalog:",
-    "@modelcontextprotocol/sdk": "^1.29.0",
+    "@modelcontextprotocol/sdk": "^1.32.0",
     "bun-types": "catalog:",
     "vitest": "catalog:"
   }

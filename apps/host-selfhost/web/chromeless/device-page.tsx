@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 
 import { Button } from "@executor-js/react/components/button";
+import { DEVICE_LOGIN_CLIENT_ID } from "../../src/auth/device-client";
 
 // ---------------------------------------------------------------------------
 // CLI device-login verification page. Better Auth's deviceAuthorization()
@@ -40,7 +41,15 @@ export const DevicePage = () => {
         { credentials: "include", headers: { accept: "application/json" } },
       );
       if (!alive) return;
-      if (res.ok) {
+      const request = res.ok
+        ? ((await res.json()) as { client_id?: string; scope?: string; status?: string })
+        : null;
+      if (!alive) return;
+      if (
+        request?.status === "pending" &&
+        request.client_id === DEVICE_LOGIN_CLIENT_ID &&
+        !request.scope
+      ) {
         setPhase("ready");
       } else {
         setPhase("error");
@@ -95,7 +104,7 @@ export const DevicePage = () => {
         {phase === "ready" && (
           <>
             <p className="text-xs text-muted-foreground">
-              A signed-in device will be able to act as your account through the CLI.
+              Client: Executor CLI. This device will be able to act as your account.
             </p>
             {error && <p className="text-sm text-destructive">{error}</p>}
             <div className="flex gap-3">
