@@ -7,10 +7,12 @@ import {
   IntegrationSlug,
   OAuthClientSlug,
   OAuthState,
+  Subject,
   ToolAddress,
   ToolName,
 } from "./ids";
 import { authToolFailure } from "./auth-tool-failure";
+import { createExecutor } from "./executor";
 import { decodeOAuthCallbackState } from "./oauth";
 import { OAuthStartError } from "./oauth-client";
 import { missingGrantedOAuthScopes } from "./oauth-service";
@@ -1768,5 +1770,99 @@ describe("reactive OAuth refresh on upstream 401", () => {
         expect(refreshGrants(yield* server.requests)).toHaveLength(0);
       }),
     ),
+  );
+
+  it.effect(
+    "deduplicates concurrent OAuth refreshes across separate Executor instances sharing one DB",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const server = yield* serveOAuthTestServer();
+          const sharedMemory = memoryCredentialsPlugin();
+          const { executor: setup, config } = yield* makeTestWorkspaceHarness({
+            plugins: [sharedMemory, oauthPlugin] as const,
+          });
+          yield* setup.acme.seed();
+          yield* setup.oauth.createClient({
+            owner: "org",
+            slug: CLIENT,
+            authorizationUrl: server.authorizationEndpoint,
+            tokenUrl: server.tokenEndpoint,
+            grant: "authorization_code",
+            clientId: "test-client",
+            clientSecret: "test-secret",
+          });
+          const started = yield* setup.oauth.start({
+            owner: "org",
+            client: CLIENT,
+            clientOwner: "org",
+            name: ConnectionName.make("main"),
+            integration: INTEG,
+            template: TEMPLATE,
+          });
+          expect(started.status).toBe("redirect");
+          if (started.status !== "redirect") return;
+          const callback = yield* server.completeAuthorizationCodeFlow({
+            authorizationUrl: started.authorizationUrl,
+          });
+          yield* setup.oauth.complete({ state: started.state, code: callback.code });
+
+          yield* Effect.promise(() =>
+            config.db.updateMany("connection", {
+              where: (b) => b("name", "=", "main"),
+              set: { expires_at: Date.now() - 60_000 },
+            }),
+          );
+          yield* server.clearRequests;
+
+          // Two separate per-request Executor handles (different subjects) on
+          // the same DB resolving the same expired org connection concurrently.
+          const execA = yield* createExecutor({
+            tenant: config.tenant,
+            subject: Subject.make("req-a"),
+            db: config.db,
+            onElicitation: "accept-all",
+            plugins: [sharedMemory, oauthPlugin] as const,
+          });
+          const execB = yield* createExecutor({
+            tenant: config.tenant,
+            subject: Subject.make("req-b"),
+            db: config.db,
+            onElicitation: "accept-all",
+            plugins: [sharedMemory, oauthPlugin] as const,
+          });
+
+          const [resA, resB] = yield* Effect.all(
+            [
+              execA.execute(ToolAddress.make("tools.acme.org.main.whoami"), {}),
+              execB.execute(ToolAddress.make("tools.acme.org.main.whoami"), {}),
+            ],
+            { concurrency: "unbounded" },
+          );
+
+          expect(resA).toEqual(resB);
+          expect(resA).toMatchObject({ token: expect.any(String) });
+          expect(refreshGrants(yield* server.requests)).toHaveLength(1);
+
+          // A subsequent expiry refreshes cleanly with the rotated refresh token.
+          yield* Effect.promise(() =>
+            config.db.updateMany("connection", {
+              where: (b) => b("name", "=", "main"),
+              set: { expires_at: Date.now() - 60_000 },
+            }),
+          );
+          const execC = yield* createExecutor({
+            tenant: config.tenant,
+            subject: Subject.make("req-c"),
+            db: config.db,
+            onElicitation: "accept-all",
+            plugins: [sharedMemory, oauthPlugin] as const,
+          });
+          const resC = yield* execC.execute(ToolAddress.make("tools.acme.org.main.whoami"), {});
+          expect(resC).toMatchObject({ token: expect.any(String) });
+          expect(resC).not.toEqual(resA);
+          expect(refreshGrants(yield* server.requests)).toHaveLength(2);
+        }),
+      ),
   );
 });

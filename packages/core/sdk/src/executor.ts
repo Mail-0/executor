@@ -1550,6 +1550,25 @@ const staticToolSchemaRoot = (
   return typeof materialize === "function" ? materialize({ target: "draft-07" }) : jsonSchema;
 };
 
+type RefreshInFlightEntry = Effect.Effect<
+  string | null,
+  StorageFailure | CredentialResolutionError
+>;
+
+// Share the in-flight OAuth refresh gate across every `createExecutor` handle
+// backed by the same underlying DB (e.g. per-request `makeScopedExecutor`
+// instances in `host-shared` / `host-cloud`), so two concurrent requests for
+// the same org connection cannot both send the same rotating refresh token.
+const refreshInFlightByDb = new WeakMap<object, Map<string, RefreshInFlightEntry>>();
+
+const refreshInFlightForDb = (dbKey: object): Map<string, RefreshInFlightEntry> => {
+  const existing = refreshInFlightByDb.get(dbKey);
+  if (existing) return existing;
+  const created = new Map<string, RefreshInFlightEntry>();
+  refreshInFlightByDb.set(dbKey, created);
+  return created;
+};
+
 export const createExecutor = <const TPlugins extends readonly AnyPlugin[] = readonly []>(
   config: ExecutorConfig<TPlugins>,
 ): Effect.Effect<Executor<TPlugins>, StorageFailure> =>
@@ -1750,16 +1769,14 @@ export const createExecutor = <const TPlugins extends readonly AnyPlugin[] = rea
       });
 
     // In-flight refresh gate — concurrent resolves of the same connection share
-    // one refresh (mirrors v1's refresh deferred-map) so we never fire two
-    // refresh-token grants for the same connection in parallel (the AS rotates
-    // the refresh token; the second request would race on a consumed token).
-    const refreshInFlight = new Map<
-      string,
-      Effect.Effect<string | null, StorageFailure | CredentialResolutionError>
-    >();
+    // one refresh across all Executor handles backed by this DB so we never
+    // fire two refresh-token grants for the same connection in parallel (the AS
+    // rotates the refresh token; a second concurrent grant races on a consumed
+    // token and can trigger token-family revocation).
+    const refreshInFlight = refreshInFlightForDb(rootDbUntyped);
 
     const connectionKey = (row: ConnectionRow): string =>
-      `${row.owner}:${row.subject}:${row.integration}:${row.name}`;
+      `${tenant}:${row.owner}:${row.subject}:${row.integration}:${row.name}`;
 
     const loadOAuthClientRow = (
       owner: Owner,
@@ -1813,12 +1830,18 @@ export const createExecutor = <const TPlugins extends readonly AnyPlugin[] = rea
 
     // Perform the actual refresh-token grant and persist the rotated material.
     const performTokenRefresh = (
-      row: ConnectionRow,
+      staleRow: ConnectionRow,
       provider: CredentialProvider,
       trigger: RefreshTrigger,
     ): Effect.Effect<string | null, StorageFailure | CredentialResolutionError> =>
       Effect.gen(function* () {
-        const owner = row.owner as Owner;
+        const owner = staleRow.owner as Owner;
+        const row =
+          (yield* findConnectionRow({
+            owner,
+            integration: IntegrationSlug.make(staleRow.integration),
+            name: ConnectionName.make(staleRow.name),
+          })) ?? staleRow;
         const reauth = (message: string): CredentialResolutionError =>
           new CredentialResolutionError({
             owner,
@@ -1840,6 +1863,25 @@ export const createExecutor = <const TPlugins extends readonly AnyPlugin[] = rea
           return yield* reauth(
             "The authorization server rejected this connection's refresh token (invalid_grant). Reconnect to continue.",
           );
+        }
+
+        // A sibling request may have finished refreshing while we were waiting
+        // to enter the gate with a stale ConnectionRow. Re-checking expiry on
+        // the freshly read row avoids a redundant second refresh-token grant.
+        if (trigger === "proactive") {
+          const freshExpiresAt = row.expires_at == null ? null : Number(row.expires_at);
+          if (!shouldRefreshToken({ expiresAt: freshExpiresAt })) {
+            const tokenItemId =
+              connectionItemIds(row)[PRIMARY_INPUT_VARIABLE] ??
+              `connection:${row.owner}:${row.integration}:${row.name}:${PRIMARY_INPUT_VARIABLE}`;
+            const freshAccess = yield* provider.get(ProviderItemId.make(tokenItemId));
+            if (freshAccess !== null) {
+              yield* Effect.annotateCurrentSpan({
+                "executor.oauth.refresh.skipped_already_fresh": true,
+              });
+              return freshAccess;
+            }
+          }
         }
 
         // Load the backing app by the owner STORED on the connection (a Personal
@@ -2029,8 +2071,8 @@ export const createExecutor = <const TPlugins extends readonly AnyPlugin[] = rea
             // emails or org names.
             "executor.tenant": tenant,
             ...(subject != null ? { "executor.subject": subject } : {}),
-            "executor.integration": String(row.integration),
-            "executor.connection": String(row.name),
+            "executor.integration": String(staleRow.integration),
+            "executor.connection": String(staleRow.name),
             // Which path drove this refresh: the expiry check ahead of a call,
             // or an upstream 401 on a token we believed was still good. The
             // ratio is the health signal — a rising `reactive` share means
@@ -2062,8 +2104,12 @@ export const createExecutor = <const TPlugins extends readonly AnyPlugin[] = rea
         // `Effect.cached` memoizes the grant onto a deferred: it runs once and
         // replays to every awaiter sharing this entry.
         const memoized = yield* Effect.cached(performTokenRefresh(row, provider, trigger));
-        const gated = memoized.pipe(
-          Effect.ensuring(Effect.sync(() => refreshInFlight.delete(key))),
+        const gated: RefreshInFlightEntry = memoized.pipe(
+          Effect.ensuring(
+            Effect.sync(() => {
+              if (refreshInFlight.get(key) === gated) refreshInFlight.delete(key);
+            }),
+          ),
         );
         // Re-check after building (a peer fiber may have registered first while
         // we built ours) so everyone converges on the same shared grant.
