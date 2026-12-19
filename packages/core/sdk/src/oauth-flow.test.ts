@@ -1,5 +1,5 @@
 import { describe, expect, it } from "@effect/vitest";
-import { Effect, Predicate } from "effect";
+import { Deferred, Effect, Fiber, Predicate } from "effect";
 
 import {
   AuthTemplateSlug,
@@ -7,11 +7,13 @@ import {
   IntegrationSlug,
   OAuthClientSlug,
   OAuthState,
+  ProviderKey,
   Subject,
   ToolAddress,
   ToolName,
 } from "./ids";
 import { authToolFailure } from "./auth-tool-failure";
+import type { CredentialProvider } from "./provider";
 import { createExecutor } from "./executor";
 import { decodeOAuthCallbackState } from "./oauth";
 import { OAuthStartError } from "./oauth-client";
@@ -1864,5 +1866,119 @@ describe("reactive OAuth refresh on upstream 401", () => {
           expect(refreshGrants(yield* server.requests)).toHaveLength(2);
         }),
       ),
+  );
+
+  it.effect("does not evict an in-flight OAuth refresh when a waiting fiber is interrupted", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const server = yield* serveOAuthTestServer();
+        const refreshStarted = yield* Deferred.make<void>();
+        const releaseRefresh = yield* Deferred.make<void>();
+        let pauseNextRefreshRead = false;
+
+        const gatedMemory = definePlugin(() => {
+          const store = new Map<string, string>();
+          const provider: CredentialProvider = {
+            key: ProviderKey.make("memory"),
+            writable: true,
+            get: (id) =>
+              Effect.gen(function* () {
+                if (pauseNextRefreshRead && String(id).endsWith(":refresh")) {
+                  pauseNextRefreshRead = false;
+                  yield* Deferred.succeed(refreshStarted, undefined);
+                  yield* Deferred.await(releaseRefresh);
+                }
+                return store.get(String(id)) ?? null;
+              }),
+            set: (id, value) =>
+              Effect.sync(() => {
+                store.set(String(id), value);
+              }),
+            delete: (id) =>
+              Effect.sync(() => {
+                store.delete(String(id));
+              }),
+            list: () => Effect.sync(() => []),
+          };
+          return {
+            id: "memory-credentials" as const,
+            storage: () => ({}),
+            credentialProviders: [provider],
+          };
+        })();
+
+        const { executor: setup, config } = yield* makeTestWorkspaceHarness({
+          plugins: [gatedMemory, oauthPlugin] as const,
+        });
+        yield* setup.acme.seed();
+        yield* setup.oauth.createClient({
+          owner: "org",
+          slug: CLIENT,
+          authorizationUrl: server.authorizationEndpoint,
+          tokenUrl: server.tokenEndpoint,
+          grant: "authorization_code",
+          clientId: "test-client",
+          clientSecret: "test-secret",
+        });
+        const started = yield* setup.oauth.start({
+          owner: "org",
+          client: CLIENT,
+          clientOwner: "org",
+          name: ConnectionName.make("main"),
+          integration: INTEG,
+          template: TEMPLATE,
+        });
+        expect(started.status).toBe("redirect");
+        if (started.status !== "redirect") return;
+        const callback = yield* server.completeAuthorizationCodeFlow({
+          authorizationUrl: started.authorizationUrl,
+        });
+        yield* setup.oauth.complete({ state: started.state, code: callback.code });
+
+        yield* Effect.promise(() =>
+          config.db.updateMany("connection", {
+            where: (b) => b("name", "=", "main"),
+            set: { expires_at: Date.now() - 60_000 },
+          }),
+        );
+        yield* server.clearRequests;
+
+        const makeExec = (subject: string) =>
+          createExecutor({
+            tenant: config.tenant,
+            subject: Subject.make(subject),
+            db: config.db,
+            onElicitation: "accept-all",
+            plugins: [gatedMemory, oauthPlugin] as const,
+          });
+        const execA = yield* makeExec("req-a");
+        const execB = yield* makeExec("req-b");
+        const execC = yield* makeExec("req-c");
+        const addr = ToolAddress.make("tools.acme.org.main.whoami");
+
+        // Start fiber A's refresh and pause it mid-flight before it saves the rotated token.
+        pauseNextRefreshRead = true;
+        const fiberA = yield* Effect.forkChild(execA.execute(addr, {}));
+        yield* Deferred.await(refreshStarted);
+
+        // Fiber B joins the in-flight refresh, then gets interrupted (e.g. canceled health check).
+        const fiberB = yield* Effect.forkChild(execB.execute(addr, {}));
+        yield* Effect.promise(() => new Promise((resolve) => setTimeout(resolve, 25)));
+        yield* Fiber.interrupt(fiberB);
+
+        // Fiber C arrives while fiber A's refresh is still running: it must join
+        // fiber A's gate instead of starting a second refresh with the old token.
+        const fiberC = yield* Effect.forkChild(execC.execute(addr, {}));
+        yield* Effect.promise(() => new Promise((resolve) => setTimeout(resolve, 25)));
+
+        yield* Deferred.succeed(releaseRefresh, undefined);
+        const resA = yield* Fiber.join(fiberA);
+        const resC = yield* Fiber.join(fiberC);
+
+        expect(resA).toEqual(resC);
+        expect(resA).toMatchObject({ token: expect.any(String) });
+        expect(refreshGrants(yield* server.requests)).toHaveLength(1);
+      }),
+    ),
   );
 });

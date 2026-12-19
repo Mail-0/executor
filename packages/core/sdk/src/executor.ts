@@ -2101,16 +2101,24 @@ export const createExecutor = <const TPlugins extends readonly AnyPlugin[] = rea
         // grant rather than replaying the stale memoized one.
         const existing = refreshInFlight.get(key);
         if (existing) return yield* existing;
-        // `Effect.cached` memoizes the grant onto a deferred: it runs once and
-        // replays to every awaiter sharing this entry.
-        const memoized = yield* Effect.cached(performTokenRefresh(row, provider, trigger));
-        const gated: RefreshInFlightEntry = memoized.pipe(
-          Effect.ensuring(
-            Effect.sync(() => {
-              if (refreshInFlight.get(key) === gated) refreshInFlight.delete(key);
-            }),
+        // `Effect.cached` memoizes the grant onto a latch: it runs once and
+        // replays to every awaiter sharing this entry. Attaching `ensuring`
+        // inside `Effect.cached` ensures cleanup runs only when the underlying
+        // refresh itself settles — interrupting a waiting fiber must not evict
+        // an in-flight refresh from the shared gate.
+        let gated: RefreshInFlightEntry | undefined;
+        const memoized = yield* Effect.cached(
+          performTokenRefresh(row, provider, trigger).pipe(
+            Effect.ensuring(
+              Effect.sync(() => {
+                if (gated !== undefined && refreshInFlight.get(key) === gated) {
+                  refreshInFlight.delete(key);
+                }
+              }),
+            ),
           ),
         );
+        gated = memoized;
         // Re-check after building (a peer fiber may have registered first while
         // we built ours) so everyone converges on the same shared grant.
         const winner = refreshInFlight.get(key) ?? gated;
