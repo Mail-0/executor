@@ -695,4 +695,78 @@ describe("createExecutor", () => {
       expect((error as ToolNotFoundError).suggestions).toEqual([]);
     }),
   );
+
+  it.effect("wrong-owner fallback prioritizes matching connection over other connections", () =>
+    Effect.gen(function* () {
+      const executor = yield* makeTestExecutor({
+        plugins: [demoPlugin] as const,
+      });
+      yield* executor.demo.seed();
+      for (const name of ["a", "b", "c", "d", "e", "f", String(CONN)]) {
+        yield* executor.connections.create({
+          owner: "user",
+          name: ConnectionName.make(name),
+          integration: INTEG,
+          template: TEMPLATE,
+          from: {
+            provider: ProviderKey.make("memory"),
+            id: ProviderItemId.make("v"),
+          },
+        });
+      }
+
+      const result = yield* Effect.result(executor.execute(addr("run"), {}));
+      expect(Result.isFailure(result)).toBe(true);
+      if (!Result.isFailure(result)) return;
+      const error = result.failure;
+      expect(Predicate.isTagged(error, "ToolNotFoundError")).toBe(true);
+      expect((error as ToolNotFoundError).suggestions).toEqual([
+        ToolAddress.make(`tools.${INTEG}.user.${CONN}.run`),
+      ]);
+    }),
+  );
+
+  it.effect("ToolNotFoundError suggestions omit tools blocked by active toolkit policy", () =>
+    Effect.gen(function* () {
+      const toolkitPolicyPlugin = definePlugin(() => ({
+        id: "toolkit-policy-test" as const,
+        storage: () => ({}),
+        toolPolicyProvider: () => ({
+          list: () =>
+            Effect.succeed([
+              {
+                id: "allow-inspect-only",
+                pattern: `${INTEG}.user.${CONN}.inspect`,
+                action: "approve" as const,
+                position: "a0",
+              },
+            ]),
+        }),
+      }))();
+
+      const executor = yield* makeTestExecutor({
+        plugins: [demoPlugin, toolkitPolicyPlugin] as const,
+      });
+      yield* executor.demo.seed();
+      yield* executor.connections.create({
+        owner: "user",
+        name: CONN,
+        integration: INTEG,
+        template: TEMPLATE,
+        from: {
+          provider: ProviderKey.make("memory"),
+          id: ProviderItemId.make("v"),
+        },
+      });
+
+      const result = yield* Effect.result(executor.execute(addr("run"), {}));
+      expect(Result.isFailure(result)).toBe(true);
+      if (!Result.isFailure(result)) return;
+      const error = result.failure;
+      expect(Predicate.isTagged(error, "ToolNotFoundError")).toBe(true);
+      expect((error as ToolNotFoundError).suggestions).toEqual([
+        ToolAddress.make(`tools.${INTEG}.user.${CONN}.inspect`),
+      ]);
+    }),
+  );
 });
