@@ -4425,8 +4425,6 @@ export const createExecutor = <const TPlugins extends readonly AnyPlugin[] = rea
         b("connection", "=", String(parsed.connection)),
       );
 
-    const suggestionQueryLimit = activeToolPolicyProvider ? undefined : TOOL_SUGGESTION_LIMIT;
-
     const filterVisibleSuggestionRows = (
       rows: readonly ToolInvocationRow[],
       policyRules: ActivePolicyRuleSet,
@@ -4461,7 +4459,6 @@ export const createExecutor = <const TPlugins extends readonly AnyPlugin[] = rea
             ),
           ),
         orderBy: ["name", "asc"],
-        ...(suggestionQueryLimit !== undefined ? { limit: suggestionQueryLimit } : {}),
         select: TOOL_INVOCATION_COLUMNS,
       });
 
@@ -4471,7 +4468,6 @@ export const createExecutor = <const TPlugins extends readonly AnyPlugin[] = rea
       core.findMany("tool", {
         where: toolRowsForConnectionWhere(parsed),
         orderBy: ["name", "asc"],
-        ...(suggestionQueryLimit !== undefined ? { limit: suggestionQueryLimit } : {}),
         select: TOOL_INVOCATION_COLUMNS,
       });
 
@@ -4488,7 +4484,6 @@ export const createExecutor = <const TPlugins extends readonly AnyPlugin[] = rea
             ),
           ),
         orderBy: ["name", "asc"],
-        ...(suggestionQueryLimit !== undefined ? { limit: suggestionQueryLimit } : {}),
         select: TOOL_INVOCATION_COLUMNS,
       });
 
@@ -4498,7 +4493,6 @@ export const createExecutor = <const TPlugins extends readonly AnyPlugin[] = rea
       core.findMany("tool", {
         where: toolRowsForIntegrationConnectionWhere(parsed),
         orderBy: ["name", "asc"],
-        ...(suggestionQueryLimit !== undefined ? { limit: suggestionQueryLimit } : {}),
         select: TOOL_INVOCATION_COLUMNS,
       });
 
@@ -4515,7 +4509,6 @@ export const createExecutor = <const TPlugins extends readonly AnyPlugin[] = rea
             ),
           ),
         orderBy: ["name", "asc"],
-        ...(suggestionQueryLimit !== undefined ? { limit: suggestionQueryLimit } : {}),
         select: TOOL_INVOCATION_COLUMNS,
       });
 
@@ -4525,7 +4518,6 @@ export const createExecutor = <const TPlugins extends readonly AnyPlugin[] = rea
       core.findMany("tool", {
         where: (b: AnyCb) => b("integration", "=", String(parsed.integration)),
         orderBy: ["name", "asc"],
-        ...(suggestionQueryLimit !== undefined ? { limit: suggestionQueryLimit } : {}),
         select: TOOL_INVOCATION_COLUMNS,
       });
 
