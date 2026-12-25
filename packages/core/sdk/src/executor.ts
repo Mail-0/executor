@@ -4446,6 +4446,33 @@ export const createExecutor = <const TPlugins extends readonly AnyPlugin[] = rea
         select: TOOL_INVOCATION_COLUMNS,
       });
 
+    const searchToolRowsForIntegration = (
+      parsed: ParsedToolAddress,
+    ): Effect.Effect<readonly ToolInvocationRow[], StorageFailure> =>
+      core.findMany("tool", {
+        where: (b: AnyCb) =>
+          b.and(
+            b("integration", "=", String(parsed.integration)),
+            b.or(
+              b("name", "contains", String(parsed.tool)),
+              b("description", "contains", String(parsed.tool)),
+            ),
+          ),
+        orderBy: ["name", "asc"],
+        limit: TOOL_SUGGESTION_LIMIT,
+        select: TOOL_INVOCATION_COLUMNS,
+      });
+
+    const findToolRowsForIntegration = (
+      parsed: ParsedToolAddress,
+    ): Effect.Effect<readonly ToolInvocationRow[], StorageFailure> =>
+      core.findMany("tool", {
+        where: (b: AnyCb) => b("integration", "=", String(parsed.integration)),
+        orderBy: ["name", "asc"],
+        limit: TOOL_SUGGESTION_LIMIT,
+        select: TOOL_INVOCATION_COLUMNS,
+      });
+
     const execute = (
       address: ToolAddress,
       args: unknown,
@@ -4536,9 +4563,17 @@ export const createExecutor = <const TPlugins extends readonly AnyPlugin[] = rea
           const searchMatches = yield* searchToolRowsForConnection(parsed);
           const connectionTools =
             searchMatches.length > 0 ? searchMatches : yield* findToolRowsForConnection(parsed);
+          let suggestionRows = connectionTools;
+          if (suggestionRows.length === 0) {
+            const integrationMatches = yield* searchToolRowsForIntegration(parsed);
+            suggestionRows =
+              integrationMatches.length > 0
+                ? integrationMatches
+                : yield* findToolRowsForIntegration(parsed);
+          }
           return yield* new ToolNotFoundError({
             address,
-            suggestions: toolSuggestions(connectionTools),
+            suggestions: toolSuggestions(suggestionRows),
           });
         }
 
