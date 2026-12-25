@@ -2,6 +2,7 @@ import { describe, expect, it } from "@effect/vitest";
 import { Data, Effect, Predicate, Result } from "effect";
 
 import { ToolNotFoundError } from "./errors";
+import { createExecutor } from "./executor";
 import {
   AuthTemplateSlug,
   ConnectionName,
@@ -9,13 +10,14 @@ import {
   OAuthClientSlug,
   ProviderItemId,
   ProviderKey,
+  Subject,
   ToolAddress,
   ToolName,
 } from "./ids";
 import { definePlugin } from "./plugin";
 import type { CredentialProvider } from "./provider";
 import { IntegrationDetectionResult } from "./types";
-import { makeTestExecutor, memoryCredentialsPlugin } from "./testing";
+import { makeTestExecutor, makeTestWorkspaceHarness, memoryCredentialsPlugin } from "./testing";
 import { serveOAuthTestServer } from "./testing/oauth-test-server";
 
 // removed: v1 secret browser-handoff, source.configure, case-insensitive tool-id
@@ -600,6 +602,171 @@ describe("createExecutor", () => {
           String(suggestion).startsWith(`tools.${INTEG}.org.${CONN}.`),
         ),
       ).toBe(true);
+    }),
+  );
+
+  it.effect("execute suggests user-owned tool when caller passes org owner", () =>
+    Effect.gen(function* () {
+      const executor = yield* makeTestExecutor({
+        plugins: [demoPlugin] as const,
+      });
+      yield* executor.demo.seed();
+      yield* executor.connections.create({
+        owner: "user",
+        name: CONN,
+        integration: INTEG,
+        template: TEMPLATE,
+        from: {
+          provider: ProviderKey.make("memory"),
+          id: ProviderItemId.make("v"),
+        },
+      });
+
+      const result = yield* Effect.result(executor.execute(addr("run"), {}));
+      expect(Result.isFailure(result)).toBe(true);
+      if (!Result.isFailure(result)) return;
+      const error = result.failure;
+      expect(Predicate.isTagged(error, "ToolNotFoundError")).toBe(true);
+      expect((error as ToolNotFoundError).suggestions).toEqual([
+        ToolAddress.make(`tools.${INTEG}.user.${CONN}.run`),
+      ]);
+    }),
+  );
+
+  it.effect("execute suggests org-owned tool when caller passes user owner", () =>
+    Effect.gen(function* () {
+      const executor = yield* makeTestExecutor({
+        plugins: [demoPlugin] as const,
+      });
+      yield* executor.demo.seed();
+      yield* executor.connections.create({
+        owner: "org",
+        name: CONN,
+        integration: INTEG,
+        template: TEMPLATE,
+        from: {
+          provider: ProviderKey.make("memory"),
+          id: ProviderItemId.make("v"),
+        },
+      });
+
+      const result = yield* Effect.result(
+        executor.execute(ToolAddress.make(`tools.${INTEG}.user.${CONN}.run`), {}),
+      );
+      expect(Result.isFailure(result)).toBe(true);
+      if (!Result.isFailure(result)) return;
+      const error = result.failure;
+      expect(Predicate.isTagged(error, "ToolNotFoundError")).toBe(true);
+      expect((error as ToolNotFoundError).suggestions).toEqual([addr("run")]);
+    }),
+  );
+
+  it.effect("cross-owner fallback suggestions never leak another subject's user-owned tools", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeTestWorkspaceHarness({
+        plugins: [demoPlugin] as const,
+        subject: "user-a",
+      });
+      yield* harness.executor.demo.seed();
+      yield* harness.executor.connections.create({
+        owner: "user",
+        name: CONN,
+        integration: INTEG,
+        template: TEMPLATE,
+        from: {
+          provider: ProviderKey.make("memory"),
+          id: ProviderItemId.make("v"),
+        },
+      });
+
+      const otherUserExecutor = yield* Effect.acquireRelease(
+        createExecutor({
+          ...harness.config,
+          subject: Subject.make("user-b"),
+        }),
+        (ex) => ex.close().pipe(Effect.ignore),
+      );
+
+      const result = yield* Effect.result(otherUserExecutor.execute(addr("run"), {}));
+      expect(Result.isFailure(result)).toBe(true);
+      if (!Result.isFailure(result)) return;
+      const error = result.failure;
+      expect(Predicate.isTagged(error, "ToolNotFoundError")).toBe(true);
+      expect((error as ToolNotFoundError).suggestions).toEqual([]);
+    }),
+  );
+
+  it.effect("wrong-owner fallback prioritizes matching connection over other connections", () =>
+    Effect.gen(function* () {
+      const executor = yield* makeTestExecutor({
+        plugins: [demoPlugin] as const,
+      });
+      yield* executor.demo.seed();
+      for (const name of ["a", "b", "c", "d", "e", "f", String(CONN)]) {
+        yield* executor.connections.create({
+          owner: "user",
+          name: ConnectionName.make(name),
+          integration: INTEG,
+          template: TEMPLATE,
+          from: {
+            provider: ProviderKey.make("memory"),
+            id: ProviderItemId.make("v"),
+          },
+        });
+      }
+
+      const result = yield* Effect.result(executor.execute(addr("run"), {}));
+      expect(Result.isFailure(result)).toBe(true);
+      if (!Result.isFailure(result)) return;
+      const error = result.failure;
+      expect(Predicate.isTagged(error, "ToolNotFoundError")).toBe(true);
+      expect((error as ToolNotFoundError).suggestions).toEqual([
+        ToolAddress.make(`tools.${INTEG}.user.${CONN}.run`),
+      ]);
+    }),
+  );
+
+  it.effect("ToolNotFoundError suggestions omit tools blocked by active toolkit policy", () =>
+    Effect.gen(function* () {
+      const toolkitPolicyPlugin = definePlugin(() => ({
+        id: "toolkit-policy-test" as const,
+        storage: () => ({}),
+        toolPolicyProvider: () => ({
+          list: () =>
+            Effect.succeed([
+              {
+                id: "allow-inspect-only",
+                pattern: `${INTEG}.user.${CONN}.inspect`,
+                action: "approve" as const,
+                position: "a0",
+              },
+            ]),
+        }),
+      }))();
+
+      const executor = yield* makeTestExecutor({
+        plugins: [demoPlugin, toolkitPolicyPlugin] as const,
+      });
+      yield* executor.demo.seed();
+      yield* executor.connections.create({
+        owner: "user",
+        name: CONN,
+        integration: INTEG,
+        template: TEMPLATE,
+        from: {
+          provider: ProviderKey.make("memory"),
+          id: ProviderItemId.make("v"),
+        },
+      });
+
+      const result = yield* Effect.result(executor.execute(addr("run"), {}));
+      expect(Result.isFailure(result)).toBe(true);
+      if (!Result.isFailure(result)) return;
+      const error = result.failure;
+      expect(Predicate.isTagged(error, "ToolNotFoundError")).toBe(true);
+      expect((error as ToolNotFoundError).suggestions).toEqual([
+        ToolAddress.make(`tools.${INTEG}.user.${CONN}.inspect`),
+      ]);
     }),
   );
 });

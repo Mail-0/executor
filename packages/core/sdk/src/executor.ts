@@ -4419,6 +4419,33 @@ export const createExecutor = <const TPlugins extends readonly AnyPlugin[] = rea
         b("connection", "=", String(parsed.connection)),
       );
 
+    const toolRowsForIntegrationConnectionWhere = (parsed: ParsedToolAddress) => (b: AnyCb) =>
+      b.and(
+        b("integration", "=", String(parsed.integration)),
+        b("connection", "=", String(parsed.connection)),
+      );
+
+    const filterVisibleSuggestionRows = (
+      rows: readonly ToolInvocationRow[],
+      policyRules: ActivePolicyRuleSet,
+    ): Effect.Effect<readonly ToolInvocationRow[], StorageFailure> =>
+      Effect.gen(function* () {
+        const visible: ToolInvocationRow[] = [];
+        for (const row of rows) {
+          const tool = rowToTool(row);
+          const annotations = decodeJsonColumn(row.annotations) as ToolAnnotations | undefined;
+          const effective = yield* resolvePolicyFromRuleSet(
+            normalizedPolicyId(tool),
+            policyRules,
+            annotations?.requiresApproval,
+          );
+          if (effective.action === "block") continue;
+          visible.push(row);
+          if (visible.length >= TOOL_SUGGESTION_LIMIT) break;
+        }
+        return visible;
+      });
+
     const searchToolRowsForConnection = (
       parsed: ParsedToolAddress,
     ): Effect.Effect<readonly ToolInvocationRow[], StorageFailure> =>
@@ -4432,7 +4459,6 @@ export const createExecutor = <const TPlugins extends readonly AnyPlugin[] = rea
             ),
           ),
         orderBy: ["name", "asc"],
-        limit: TOOL_SUGGESTION_LIMIT,
         select: TOOL_INVOCATION_COLUMNS,
       });
 
@@ -4442,7 +4468,56 @@ export const createExecutor = <const TPlugins extends readonly AnyPlugin[] = rea
       core.findMany("tool", {
         where: toolRowsForConnectionWhere(parsed),
         orderBy: ["name", "asc"],
-        limit: TOOL_SUGGESTION_LIMIT,
+        select: TOOL_INVOCATION_COLUMNS,
+      });
+
+    const searchToolRowsForIntegrationConnection = (
+      parsed: ParsedToolAddress,
+    ): Effect.Effect<readonly ToolInvocationRow[], StorageFailure> =>
+      core.findMany("tool", {
+        where: (b: AnyCb) =>
+          b.and(
+            toolRowsForIntegrationConnectionWhere(parsed)(b),
+            b.or(
+              b("name", "contains", String(parsed.tool)),
+              b("description", "contains", String(parsed.tool)),
+            ),
+          ),
+        orderBy: ["name", "asc"],
+        select: TOOL_INVOCATION_COLUMNS,
+      });
+
+    const findToolRowsForIntegrationConnection = (
+      parsed: ParsedToolAddress,
+    ): Effect.Effect<readonly ToolInvocationRow[], StorageFailure> =>
+      core.findMany("tool", {
+        where: toolRowsForIntegrationConnectionWhere(parsed),
+        orderBy: ["name", "asc"],
+        select: TOOL_INVOCATION_COLUMNS,
+      });
+
+    const searchToolRowsForIntegration = (
+      parsed: ParsedToolAddress,
+    ): Effect.Effect<readonly ToolInvocationRow[], StorageFailure> =>
+      core.findMany("tool", {
+        where: (b: AnyCb) =>
+          b.and(
+            b("integration", "=", String(parsed.integration)),
+            b.or(
+              b("name", "contains", String(parsed.tool)),
+              b("description", "contains", String(parsed.tool)),
+            ),
+          ),
+        orderBy: ["name", "asc"],
+        select: TOOL_INVOCATION_COLUMNS,
+      });
+
+    const findToolRowsForIntegration = (
+      parsed: ParsedToolAddress,
+    ): Effect.Effect<readonly ToolInvocationRow[], StorageFailure> =>
+      core.findMany("tool", {
+        where: (b: AnyCb) => b("integration", "=", String(parsed.integration)),
+        orderBy: ["name", "asc"],
         select: TOOL_INVOCATION_COLUMNS,
       });
 
@@ -4533,12 +4608,31 @@ export const createExecutor = <const TPlugins extends readonly AnyPlugin[] = rea
           select: TOOL_INVOCATION_COLUMNS,
         });
         if (!row) {
-          const searchMatches = yield* searchToolRowsForConnection(parsed);
-          const connectionTools =
-            searchMatches.length > 0 ? searchMatches : yield* findToolRowsForConnection(parsed);
+          const policyRules = yield* listActivePolicyRuleSet();
+          const pickVisible = (
+            query: Effect.Effect<readonly ToolInvocationRow[], StorageFailure>,
+          ): Effect.Effect<readonly ToolInvocationRow[], StorageFailure> =>
+            query.pipe(Effect.flatMap((rows) => filterVisibleSuggestionRows(rows, policyRules)));
+
+          let suggestionRows = yield* pickVisible(searchToolRowsForConnection(parsed));
+          if (suggestionRows.length === 0) {
+            suggestionRows = yield* pickVisible(findToolRowsForConnection(parsed));
+          }
+          if (suggestionRows.length === 0) {
+            suggestionRows = yield* pickVisible(searchToolRowsForIntegrationConnection(parsed));
+          }
+          if (suggestionRows.length === 0) {
+            suggestionRows = yield* pickVisible(findToolRowsForIntegrationConnection(parsed));
+          }
+          if (suggestionRows.length === 0) {
+            suggestionRows = yield* pickVisible(searchToolRowsForIntegration(parsed));
+          }
+          if (suggestionRows.length === 0) {
+            suggestionRows = yield* pickVisible(findToolRowsForIntegration(parsed));
+          }
           return yield* new ToolNotFoundError({
             address,
-            suggestions: toolSuggestions(connectionTools),
+            suggestions: toolSuggestions(suggestionRows),
           });
         }
 
