@@ -76,7 +76,6 @@
   },
   "dependencies": {
     "@effect/platform-node": "catalog:",
-    "@executor-js/config": "workspace:*",
     "@executor-js/sdk": "workspace:*",
     "js-yaml": "4.1.1",
     "lucide-react": "^1.7.0",

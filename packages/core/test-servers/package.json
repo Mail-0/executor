@@ -19,7 +19,6 @@
     "zod": "4.4.3"
   },
   "devDependencies": {
-    "@cloudflare/workers-types": "^4.20250620.0",
     "@effect/vitest": "catalog:",
     "typescript": "catalog:",
     "vitest": "catalog:",

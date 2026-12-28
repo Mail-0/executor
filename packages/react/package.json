@@ -37,7 +37,6 @@
     "@effect/atom-react": "catalog:",
     "@executor-js/api": "workspace:*",
     "@executor-js/sdk": "workspace:*",
-    "@hookform/resolvers": "^5.2.2",
     "@lobehub/icons": "^5.4.0",
     "@shikijs/langs": "^4.0.2",
     "@shikijs/themes": "^4.0.2",

@@ -84,7 +84,6 @@
         "@jitl/quickjs-wasmfile-release-sync": "catalog:",
         "@modelcontextprotocol/sdk": "^1.32.0",
         "@opentelemetry/api": "~1.9.0",
-        "@opentelemetry/exporter-logs-otlp-http": "^0.214.0",
         "@opentelemetry/exporter-trace-otlp-http": "^0.214.0",
         "@opentelemetry/resources": "^2.6.1",
         "@opentelemetry/sdk-logs": "^0.214.0",
@@ -231,7 +230,6 @@
         "@executor-js/analytics": "workspace:*",
         "@executor-js/api": "workspace:*",
         "@executor-js/app": "workspace:*",
-        "@executor-js/execution": "workspace:*",
         "@executor-js/fumadb": "workspace:*",
         "@executor-js/host-mcp": "workspace:*",
         "@executor-js/mcp-apps-shell": "workspace:*",
@@ -276,7 +274,6 @@
       "name": "@executor-js/host-shared",
       "version": "0.0.0",
       "dependencies": {
-        "@effect/platform-bun": "catalog:",
         "@executor-js/api": "workspace:*",
         "@executor-js/fumadb": "workspace:*",
         "@executor-js/host-mcp": "workspace:*",
@@ -286,7 +283,6 @@
         "@executor-js/plugin-remote-secrets": "workspace:*",
         "@executor-js/plugin-toolkits": "workspace:*",
         "@executor-js/runtime-quickjs": "workspace:*",
-        "@executor-js/sdk": "workspace:*",
         "@libsql/client": "catalog:",
         "drizzle-orm": "catalog:",
         "effect": "catalog:",
@@ -314,7 +310,6 @@
         "@executor-js/integrations-registry": "workspace:*",
         "@executor-js/mcp-apps-shell": "workspace:*",
         "@executor-js/plugin-desktop-settings": "workspace:*",
-        "@executor-js/plugin-example": "workspace:*",
         "@executor-js/plugin-file-secrets": "workspace:*",
         "@executor-js/plugin-graphql": "workspace:*",
         "@executor-js/plugin-keychain": "workspace:*",
@@ -332,7 +327,6 @@
         "@tanstack/react-router": "catalog:",
         "drizzle-orm": "catalog:",
         "effect": "catalog:",
-        "jsonc-parser": "^3.3.1",
         "react": "catalog:",
         "react-dom": "catalog:",
       },
@@ -674,7 +668,6 @@
         "zod": "4.4.3",
       },
       "devDependencies": {
-        "@cloudflare/workers-types": "^4.20250620.0",
         "@effect/vitest": "catalog:",
         "typescript": "catalog:",
         "vitest": "catalog:",
@@ -690,7 +683,6 @@
         "jsonc-parser": "^3.3.1",
       },
       "devDependencies": {
-        "@effect/vitest": "catalog:",
         "@types/node": "catalog:",
         "tsup": "catalog:",
         "typescript": "catalog:",
@@ -923,7 +915,6 @@
         "@executor-js/sdk": "workspace:*",
       },
       "devDependencies": {
-        "@effect/vitest": "catalog:",
         "@types/node": "catalog:",
         "@types/react": "catalog:",
         "bun-types": "catalog:",
@@ -961,7 +952,6 @@
       "version": "1.5.39",
       "dependencies": {
         "@effect/platform-node": "catalog:",
-        "@executor-js/config": "workspace:*",
         "@executor-js/sdk": "workspace:*",
         "graphql": "^16.12.0",
         "graphql-yoga": "^5.17.0",
@@ -1020,7 +1010,6 @@
       "dependencies": {
         "@cfworker/json-schema": "^4.1.1",
         "@effect/platform-node": "catalog:",
-        "@executor-js/config": "workspace:*",
         "@executor-js/sdk": "workspace:*",
         "@modelcontextprotocol/sdk": "^1.32.0",
         "zod": "4.4.3",
@@ -1093,7 +1082,6 @@
       "version": "1.5.39",
       "dependencies": {
         "@effect/platform-node": "catalog:",
-        "@executor-js/config": "workspace:*",
         "@executor-js/sdk": "workspace:*",
         "js-yaml": "4.1.1",
         "lucide-react": "^1.7.0",
@@ -1239,7 +1227,6 @@
         "@effect/atom-react": "catalog:",
         "@executor-js/api": "workspace:*",
         "@executor-js/sdk": "workspace:*",
-        "@hookform/resolvers": "^5.2.2",
         "@lobehub/icons": "^5.4.0",
         "@shikijs/langs": "^4.0.2",
         "@shikijs/themes": "^4.0.2",
@@ -1924,8 +1911,6 @@
     "@grpc/proto-loader": ["@grpc/proto-loader@0.8.1", "", { "dependencies": { "lodash.camelcase": "^4.3.0", "long": "^5.0.0", "protobufjs": "^7.5.5", "yargs": "^17.7.2" }, "bin": { "proto-loader-gen-types": "build/bin/proto-loader-gen-types.js" } }, "sha512-wtF6h+DY6M3YaDBPAmvuuA6jV8Sif9MjtOI5euKFWRgCDl5PeDpPsHR9u2l6St5ceY8AZgoNDww5+HvEsXFsGg=="],
 
     "@hono/node-server": ["@hono/node-server@1.19.14", "", { "peerDependencies": { "hono": "^4" } }, "sha512-GwtvgtXxnWsucXvbQXkRgqksiH2Qed37H9xHZocE5sA3N8O8O8/8FA3uclQXxXVzc9XBZuEOMK7+r02FmSpHtw=="],
-
-    "@hookform/resolvers": ["@hookform/resolvers@5.2.2", "", { "dependencies": { "@standard-schema/utils": "^0.3.0" }, "peerDependencies": { "react-hook-form": "^7.55.0" } }, "sha512-A/IxlMLShx3KjV/HeTcTfaMxdwy690+L/ZADoeaTltLx+CVuzkeVIPuybK3jrRfw7YZnmdKsVVHAlEPIAEUNlA=="],
 
     "@iarna/toml": ["@iarna/toml@2.2.5", "", {}, "sha512-trnsAYxU3xnS1gPHPyU961coFyLkh4gAD/0zQ5mymY4yOZ+CYvsPqUbOFSw0aDM4y0tV7tiFxL/1XfXPNC6IPg=="],
 

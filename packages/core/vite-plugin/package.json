@@ -46,7 +46,6 @@
     "jsonc-parser": "^3.3.1"
   },
   "devDependencies": {
-    "@effect/vitest": "catalog:",
     "@types/node": "catalog:",
     "tsup": "catalog:",
     "typescript": "catalog:",
