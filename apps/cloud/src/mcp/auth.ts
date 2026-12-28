@@ -49,7 +49,6 @@ const jwks = createCachedRemoteJWKSet(new URL(`${AUTHKIT_DOMAIN}/oauth2/jwks`));
 const MCP_PATH = "/mcp";
 export const PROTECTED_RESOURCE_METADATA_PATH = "/.well-known/oauth-protected-resource/mcp";
 export const PROTECTED_RESOURCE_METADATA_URL = `${RESOURCE_ORIGIN}${PROTECTED_RESOURCE_METADATA_PATH}`;
-export const RESOURCE_URL = `${RESOURCE_ORIGIN}${MCP_PATH}`;
 const TOOLKIT_SEGMENT = "/toolkits/";
 
 // ---------------------------------------------------------------------------

@@ -58,8 +58,3 @@ export const consumeOAuthResult = (sessionId: string): AnyResult | null => {
   store.delete(sessionId);
   return entry.result;
 };
-
-/** Test-only — clears the entire store between tests. */
-export const __resetOAuthResultStoreForTests = (): void => {
-  store.clear();
-};

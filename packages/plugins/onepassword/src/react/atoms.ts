@@ -18,11 +18,6 @@ export const onepasswordConfigAtom = OnePasswordClient.query("onepassword", "get
   reactivityKeys: [ReactivityKey.providers],
 });
 
-export const onepasswordStatusAtom = OnePasswordClient.query("onepassword", "status", {
-  timeToLive: "15 seconds",
-  reactivityKeys: [ReactivityKey.providers],
-});
-
 // ---------------------------------------------------------------------------
 // Query atoms — vaults
 // ---------------------------------------------------------------------------

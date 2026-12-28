@@ -13,8 +13,8 @@ import { HttpApiMiddleware, HttpApiSecurity } from "effect/unstable/httpapi";
 // `AuthContext` handlers read (carries roles) and the one `Unauthorized` /
 // `NoOrganization` error pair (httpApiStatus 401 / 403), shared with self-host.
 // These are the canonical tags; consumers import them from `@executor-js/api/server`
-// directly. This module reads them to declare `SessionAuth` / `OrgAuth`.
-import { AuthContext, NoOrganization, Unauthorized } from "@executor-js/api/server";
+// directly. This module reads them to declare `SessionAuth`.
+import { Unauthorized } from "@executor-js/api/server";
 
 // ---------------------------------------------------------------------------
 // Session — what every authenticated request gets
@@ -50,7 +50,7 @@ export class SessionContext extends Context.Service<SessionContext, Session>()(
 // acceptInvitation — return DATA, not an `HttpServerResponse`, so they can't
 // attach a `Set-Cookie` directly. They `yield* SessionCookies` and queue writes;
 // `SessionAuthLive` drains the queue onto the outgoing response. It's a SEPARATE
-// service, not a field on `Session`, so the session DATA stays pure — `OrgAuth`
+// service, not a field on `Session`, so the session DATA stays pure — `orgAuthMiddleware`
 // and the account API build a `Session` but never write cookies, so they carry
 // no writer. This replaces the old `@tanstack/react-start/server` `setCookie`
 // import (the one thing that pulled TanStack Start into the backend graph).
@@ -118,18 +118,3 @@ export class SessionAuth extends HttpApiMiddleware.Service<
     cookie: HttpApiSecurity.apiKey({ in: "cookie", key: "wos-session" }),
   },
 }) {}
-
-// ---------------------------------------------------------------------------
-// OrgAuth — like SessionAuth but rejects sessions with no organization.
-// Provides the shared `AuthContext` (re-exported above).
-// ---------------------------------------------------------------------------
-
-export class OrgAuth extends HttpApiMiddleware.Service<OrgAuth, { provides: AuthContext }>()(
-  "OrgAuth",
-  {
-    error: [Unauthorized, NoOrganization],
-    security: {
-      cookie: HttpApiSecurity.apiKey({ in: "cookie", key: "wos-session" }),
-    },
-  },
-) {}

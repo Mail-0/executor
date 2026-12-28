@@ -66,7 +66,7 @@ const controlPlane = Layer.mergeAll(CoreSharedServices, apiKeyService);
 // satisfied by `boot`, `DbService` per request via `requestScoped`).
 const cloudDb: Layer.Layer<DbProvider, never, DbService | AutumnService> = CloudDbProvider;
 
-const { appLayer, toWebHandler, mcpExport } = ExecutorApp.make({
+const { toWebHandler } = ExecutorApp.make({
   plugins: cloudPlugins,
   providers: {
     // Identity: the NEUTRAL `IdentityProvider`. WorkOS api-key Bearer BEATS
@@ -136,9 +136,6 @@ const { appLayer, toWebHandler, mcpExport } = ExecutorApp.make({
 });
 
 export { McpSessionDOSqlite };
-
-export const CloudAppLayer = appLayer;
-export const cloudMcpExport = mcpExport;
 
 // The unified cloud web handler: serves /api/* (incl. /api/billing/*, /api/docs),
 // /mcp, /.well-known/* — everything the worker dispatches.
