@@ -98,7 +98,3 @@ const fixedContainerHeight = (ctx: McpUiHostContext | undefined): number | null 
  */
 export const isFillDisplayMode = (ctx: McpUiHostContext | undefined): boolean =>
   ctx?.displayMode === FILL_DISPLAY_MODE && fixedContainerHeight(ctx) !== null;
-
-/** The bounded viewport height, or `null` when this host is not filling one. */
-export const fillViewportHeight = (ctx: McpUiHostContext | undefined): number | null =>
-  isFillDisplayMode(ctx) ? fixedContainerHeight(ctx) : null;

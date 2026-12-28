@@ -12,7 +12,7 @@ import { Forbidden, OrgHttpApi } from "./api";
 // Cloud-local org handlers — WorkOS domain-verification only. Members / roles /
 // invite / org-name are served by the shared WorkOS `AccountProvider` over
 // `/account/*`; this group covers the cloud-only domain endpoints behind
-// `OrgAuth` (org-scoped cookie session).
+// `orgAuthMiddleware` (org-scoped cookie session).
 // ---------------------------------------------------------------------------
 
 const requireAdmin = Effect.gen(function* () {

@@ -20,7 +20,7 @@ import { AutumnService } from "../extensions/billing/service";
 import { DbService } from "../db/db";
 import { CoreSharedServices } from "../auth/workos";
 import { CloudMeteredExecutionStackLayer } from "../engine/execution-stack-metered";
-import { ProtectedCloudApiLive, RequestScopedServicesLive } from "./layers";
+import { ProtectedCloudApiLive } from "./layers";
 
 // Re-exported for `protected-api-key-auth.node.test.ts`, which asserts the
 // per-path principal + error codes the folded resolver still produces.
@@ -122,5 +122,3 @@ export const makeProtectedApiLive = (rsLive: Layer.Layer<DbService | UserStoreSe
     Layer.provideMerge(RouterConfigLive),
   );
 };
-
-export const ProtectedApiLive = makeProtectedApiLive(RequestScopedServicesLive);

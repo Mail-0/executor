@@ -75,17 +75,11 @@ export const makeOrgApiLive = (rsLive: Layer.Layer<DbService | UserStoreService>
     Layer.provideMerge(AutumnService.Default),
   );
 
-// Default export uses the production per-request layer. Existing callers that
-// import `NonProtectedApiLive` continue to work; the `make*` factory exists for
-// tests that need to swap in a fake.
-export const NonProtectedApiLive = makeNonProtectedApiLive(RequestScopedServicesLive);
-export const OrgApiLive = makeOrgApiLive(RequestScopedServicesLive);
-
 // ---------------------------------------------------------------------------
 // Protected API
 // ---------------------------------------------------------------------------
 //
-// `ProtectedCloudApi` deliberately does NOT declare `.middleware(OrgAuth)`
+// `ProtectedCloudApi` deliberately does NOT declare an `HttpApiMiddleware`
 // — auth + per-request execution stack construction live in a single
 // `HttpRouter` middleware (`ExecutionStackMiddleware` in `./protected.ts`)
 // which has the right ordering to provide `AuthContext` AND the executor
@@ -116,5 +110,4 @@ export const OrgApiLive = makeOrgApiLive(RequestScopedServicesLive);
 const protectedApi = makeProtectedApiLayer(cloudPlugins, { errorCapture: ErrorCaptureLive });
 
 export const ProtectedCloudApi = protectedApi.api;
-export const ProtectedCloudApiHandlers = protectedApi.handlers;
 export const ProtectedCloudApiLive = protectedApi.layer;

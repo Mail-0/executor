@@ -57,23 +57,6 @@ export const currentPropagationHeaders = (
     baggage: request.headers.get("baggage") ?? undefined,
   }));
 
-export const withPropagationHeaders = (
-  request: Request,
-  propagation: IncomingPropagationHeaders,
-): Request => {
-  const headers = new Headers(request.headers);
-  if (propagation.traceparent) {
-    headers.set("traceparent", propagation.traceparent);
-  }
-  if (propagation.tracestate) {
-    headers.set("tracestate", propagation.tracestate);
-  }
-  if (propagation.baggage) {
-    headers.set("baggage", propagation.baggage);
-  }
-  return new Request(request, { headers });
-};
-
 export const withVerifiedIdentityHeaders = (
   request: Request,
   token: VerifiedTokenHeaders,
@@ -84,17 +67,6 @@ export const withVerifiedIdentityHeaders = (
   headers.set(INTERNAL_ORGANIZATION_ID_HEADER, token.organizationId ?? "");
   headers.set(INTERNAL_RESOURCE_KEY_HEADER, mcpResourceKey(resource));
   return new Request(request, { headers });
-};
-
-export const withMcpResponseHeaders = (response: Response): Response => {
-  const headers = new Headers(response.headers);
-  headers.set("access-control-allow-origin", "*");
-  headers.set("access-control-expose-headers", "mcp-session-id");
-  return new Response(response.body, {
-    status: response.status,
-    statusText: response.statusText,
-    headers,
-  });
 };
 
 // The endpoint query contract — `?elicitation_mode=` (plus the legacy

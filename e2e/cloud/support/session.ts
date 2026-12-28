@@ -150,12 +150,6 @@ export const createOrg = (
     return withRefreshedSession(identity, response, created.id);
   });
 
-/** This identity, scoped to `organizationId` for the requests it makes. */
-export const inOrg = (identity: Identity, organizationId: string): Identity => ({
-  ...identity,
-  headers: { ...identity.headers, [ORG_SELECTOR_HEADER]: organizationId },
-});
-
 /** The caller's own account id — the `externalId` the admin plane reports and
  *  the users page renders in mono. */
 export const accountIdOf = (target: TargetShape, identity: Identity): Effect.Effect<string> =>
