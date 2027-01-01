@@ -1,8 +1,10 @@
-import { generateKeyPairSync, sign, type KeyObject } from "node:crypto";
+import { generateKeyPairSync, randomUUID, sign, type KeyObject } from "node:crypto";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 
 import { Schema } from "effect";
+
+import type { DispatchClaims } from "./token";
 
 const decodeBody = Schema.decodeUnknownSync(
   Schema.fromJsonString(Schema.Struct({ value: Schema.String })),
@@ -10,21 +12,32 @@ const decodeBody = Schema.decodeUnknownSync(
 
 export const makeSigner = () => {
   const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+  const encode = (claims: DispatchClaims, key: KeyObject): string => {
+    const payload = Buffer.from(JSON.stringify(claims)).toString("base64url");
+    return `${payload}.${sign(null, Buffer.from(payload), key).toString("base64url")}`;
+  };
   const mint = (
     claims: { tenant: string; subject: string; epoch?: number; exp?: number },
     key: KeyObject = privateKey,
-  ): string => {
-    const payload = Buffer.from(
-      JSON.stringify({
-        v: 1,
+  ): string => encode({ v: 1, epoch: 0, exp: Date.now() + 60_000, ...claims }, key);
+  const mintScoped = (claims: Partial<Omit<Extract<DispatchClaims, { v: 2 }>, "v">> = {}): string =>
+    encode(
+      {
+        v: 2,
+        kid: "default",
+        aud: "executor-data",
+        worker: "worker-a",
+        op: "data",
+        jti: randomUUID(),
+        tenant: "agent-scoped",
+        subject: "",
         epoch: 0,
         exp: Date.now() + 60_000,
         ...claims,
-      }),
-    ).toString("base64url");
-    return `${payload}.${sign(null, Buffer.from(payload), key).toString("base64url")}`;
-  };
-  return { publicKey, mint };
+      },
+      privateKey,
+    );
+  return { publicKey, mint, mintScoped };
 };
 
 /** An in-memory credential store that records which caller token each request carried. */

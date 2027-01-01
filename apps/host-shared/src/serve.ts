@@ -1,4 +1,6 @@
-import { createPublicKey } from "node:crypto";
+import { createPublicKey, type KeyObject } from "node:crypto";
+
+import { Option, Schema } from "effect";
 
 import { makeSharedWorker } from "./worker";
 
@@ -46,9 +48,42 @@ const positive = (name: string): number | undefined => {
   return Number.isFinite(value) && value > 0 ? value : undefined;
 };
 
+const decodePublicKeys = Schema.decodeUnknownOption(
+  Schema.fromJsonString(Schema.Record(Schema.String, Schema.String)),
+);
+
+const readPublicKeys = (serialized: string): ReadonlyMap<string, KeyObject> => {
+  const keys = Option.getOrNull(decodePublicKeys(serialized));
+  if (!keys || Object.keys(keys).length === 0 || Object.hasOwn(keys, "")) {
+    console.error("EXECUTOR_PLATFORM_PUBLIC_KEYS must be a non-empty JSON map of key IDs to PEMs");
+    process.exit(1);
+  }
+  return new Map(Object.entries(keys).map(([kid, pem]) => [kid, createPublicKey(pem)]));
+};
+
+const allowLegacyTokens = process.env.EXECUTOR_ALLOW_LEGACY_TOKENS?.trim() !== "false";
+const workerId = allowLegacyTokens
+  ? process.env.EXECUTOR_WORKER_ID?.trim()
+  : required("EXECUTOR_WORKER_ID");
+
+const serializedKeys = process.env.EXECUTOR_PLATFORM_PUBLIC_KEYS?.trim();
+const publicKeyPem = process.env.EXECUTOR_PLATFORM_PUBLIC_KEY?.trim();
+const publicKey = publicKeyPem
+  ? createPublicKey(publicKeyPem)
+  : serializedKeys
+    ? undefined
+    : createPublicKey(required("EXECUTOR_PLATFORM_PUBLIC_KEY"));
+const publicKeys = serializedKeys
+  ? readPublicKeys(serializedKeys)
+  : publicKey &&
+    new Map([[process.env.EXECUTOR_PLATFORM_PUBLIC_KEY_ID?.trim() || "default", publicKey]]);
+
 const worker = makeSharedWorker({
   cellsDir: required("EXECUTOR_CELLS_DIR"),
-  publicKey: createPublicKey(required("EXECUTOR_PLATFORM_PUBLIC_KEY")),
+  publicKey,
+  publicKeys,
+  workerId,
+  allowLegacyTokens,
   credentialsUrl: required("EXECUTOR_CREDENTIALS_URL"),
   webBaseUrl: required("EXECUTOR_WEB_BASE_URL"),
   sessionIdleMs: positive("EXECUTOR_SESSION_IDLE_MS"),

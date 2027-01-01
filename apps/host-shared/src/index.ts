@@ -6,5 +6,16 @@ export {
   type SharedWorker,
   type SharedWorkerOptions,
 } from "./worker";
-export { verifyDispatchToken, MAX_TOKEN_LIFETIME_MS, type DispatchClaims } from "./token";
+export {
+  EXECUTOR_CREDENTIALS_TOKEN_HEADER,
+  MAX_TOKEN_LIFETIME_MS,
+  DispatchReplayCache,
+  credentialsToken,
+  verifyDispatchToken,
+  type DispatchAudience,
+  type DispatchClaims,
+  type DispatchOperation,
+  type DispatchPublicKey,
+  type DispatchVerificationOptions,
+} from "./token";
 export { TENANT_SUBJECT } from "./cell-app";
