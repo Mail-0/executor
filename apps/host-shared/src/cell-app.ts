@@ -1,5 +1,3 @@
-import type { KeyObject } from "node:crypto";
-
 import { Effect, Layer } from "effect";
 import {
   ArtifactUsageObserver,
@@ -25,7 +23,12 @@ import {
 import { makeQuickJsExecutor } from "@executor-js/runtime-quickjs";
 
 import { sharedPlugins } from "./plugins";
-import { bearerToken, verifyDispatchToken } from "./token";
+import {
+  bearerToken,
+  verifyDispatchToken,
+  type DispatchPublicKey,
+  type DispatchVerificationOptions,
+} from "./token";
 
 /** The subject a tenant-level call (empty `subject` claim) acts as. */
 export const TENANT_SUBJECT = "tenant";
@@ -33,7 +36,11 @@ export const TENANT_SUBJECT = "tenant";
 export interface CellAppOptions {
   readonly tenant: string;
   readonly db: ExecutorDbHandle;
-  readonly publicKey: KeyObject;
+  readonly publicKey: DispatchPublicKey | undefined;
+  readonly verification: Pick<
+    DispatchVerificationOptions,
+    "expectedWorker" | "allowLegacy" | "legacyPublicKey"
+  >;
   readonly credentialsUrl: string;
   readonly webBaseUrl: string;
   readonly sessionIdleMs: number;
@@ -62,7 +69,13 @@ const principalFor = (tenant: string, subject: string): Principal => ({
 export const makeCellApp = (options: CellAppOptions): CellApp => {
   const principalOf = (request: Request): Principal | null => {
     const token = bearerToken(request);
-    const claims = token ? verifyDispatchToken(token, options.publicKey) : null;
+    const claims = token
+      ? verifyDispatchToken(token, options.publicKey, {
+          ...options.verification,
+          expectedAudience: "executor-data",
+          expectedOp: "data",
+        })
+      : null;
     return claims && claims.tenant === options.tenant
       ? principalFor(claims.tenant, claims.subject)
       : null;

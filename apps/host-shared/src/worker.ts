@@ -6,7 +6,14 @@ import { makeCellApp, type CellApp } from "./cell-app";
 import { openCellDb } from "./cell-db";
 import { withCallerToken } from "./caller-token";
 import { admitEpoch, fenceEpoch, isNewerEpoch, isWritable } from "./epoch";
-import { bearerToken, verifyDispatchToken, type DispatchClaims } from "./token";
+import {
+  bearerToken,
+  credentialsToken,
+  DispatchReplayCache,
+  verifyDispatchToken,
+  type DispatchClaims,
+  type DispatchOperation,
+} from "./token";
 
 // ---------------------------------------------------------------------------
 // Shared worker: one process, many tenants. Each request carries a platform
@@ -25,7 +32,10 @@ import { bearerToken, verifyDispatchToken, type DispatchClaims } from "./token";
 
 export interface SharedWorkerOptions {
   readonly cellsDir: string;
-  readonly publicKey: KeyObject;
+  readonly publicKey?: KeyObject;
+  readonly publicKeys?: ReadonlyMap<string, KeyObject>;
+  readonly workerId?: string;
+  readonly allowLegacyTokens?: boolean;
   readonly credentialsUrl: string;
   readonly webBaseUrl: string;
   /** SQLite namespace of the cell schema. */
@@ -124,6 +134,13 @@ export const makeSharedWorker = (options: SharedWorkerOptions): SharedWorker => 
   const held = new Map<string, Promise<boolean>>();
   const closing = new Map<string, Promise<void>>();
   const releasing = new Map<string, Promise<boolean>>();
+  const replayCache = new DispatchReplayCache();
+  const publicKey = options.publicKeys ?? options.publicKey;
+  const verification = {
+    expectedWorker: options.workerId ?? "",
+    allowLegacy: options.allowLegacyTokens,
+    legacyPublicKey: options.publicKey,
+  };
 
   const claim = (tenant: string, moved: boolean): Promise<boolean> => {
     const existing = held.get(tenant);
@@ -173,7 +190,8 @@ export const makeSharedWorker = (options: SharedWorkerOptions): SharedWorker => 
         makeCellApp({
           tenant,
           db,
-          publicKey: options.publicKey,
+          publicKey,
+          verification,
           credentialsUrl: options.credentialsUrl,
           webBaseUrl: options.webBaseUrl,
           sessionIdleMs,
@@ -283,20 +301,51 @@ export const makeSharedWorker = (options: SharedWorkerOptions): SharedWorker => 
   };
 
   const handler = async (request: Request): Promise<Response> => {
+    const path = new URL(request.url).pathname;
     // Liveness for the load balancer: no tenant, no data.
-    if (request.method === "GET" && new URL(request.url).pathname === "/api/health") {
+    if (request.method === "GET" && path === "/api/health") {
       return text(200, "ok");
     }
     const token = bearerToken(request);
-    const claims = token ? verifyDispatchToken(token, options.publicKey) : null;
-    if (!token || !claims) return text(401, "unauthorized");
+    if (!token) return text(401, "unauthorized");
+    const op: DispatchOperation =
+      path === CELL_RELEASE_PATH
+        ? "cell:release"
+        : path === CELL_CREATE_PATH
+          ? "cell:create"
+          : "data";
+    const claims = verifyDispatchToken(token, publicKey, {
+      ...verification,
+      expectedAudience: op === "data" ? "executor-data" : "executor-lifecycle",
+      expectedOp: op,
+      replayCache,
+    });
+    if (!claims) return text(401, "unauthorized");
     if (!TENANT_ID.test(claims.tenant)) return text(400, "invalid tenant");
-    if (new URL(request.url).pathname === CELL_RELEASE_PATH) {
+    if (op === "cell:release") {
       return request.method === "POST" ? releaseCell(claims) : text(405, "method not allowed");
     }
     if (releasing.has(claims.tenant)) return text(503, "cell is being released");
-    if (new URL(request.url).pathname === CELL_CREATE_PATH) {
+    if (op === "cell:create") {
       return request.method === "POST" ? createCell(claims) : text(405, "method not allowed");
+    }
+    const credentialBearer = credentialsToken(request);
+    if (credentialBearer) {
+      const credentials = verifyDispatchToken(credentialBearer, publicKey, {
+        ...verification,
+        expectedAudience: "executor-credentials",
+        expectedOp: "credentials",
+        allowLegacy: false,
+      });
+      if (
+        !credentials ||
+        credentials.v !== 2 ||
+        credentials.tenant !== claims.tenant ||
+        credentials.subject !== claims.subject ||
+        credentials.epoch !== claims.epoch ||
+        !replayCache.consume(credentials.jti, credentials.exp)
+      )
+        return text(401, "unauthorized");
     }
     const cellDir = join(options.cellsDir, claims.tenant);
     if (!existsSync(join(cellDir, CELL_MARKER))) {
@@ -328,10 +377,13 @@ export const makeSharedWorker = (options: SharedWorkerOptions): SharedWorker => 
     const cell = open(claims.tenant);
     cell.inFlight += 1;
     cell.lastUsed = Date.now();
-    return withCallerToken(token, async () => (await cell.app).handler(request)).finally(() => {
-      cell.lastUsed = Date.now();
-      leave(cell);
-    });
+    const callerToken = credentialBearer ?? (claims.v === 1 ? token : undefined);
+    return withCallerToken(callerToken, async () => (await cell.app).handler(request)).finally(
+      () => {
+        cell.lastUsed = Date.now();
+        leave(cell);
+      },
+    );
   };
 
   const leave = (cell: Cell) => {

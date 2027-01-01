@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "@effect/vitest";
 
 import { makeSigner, startCredentialStore } from "./test-support";
+import { EXECUTOR_CREDENTIALS_TOKEN_HEADER } from "./token";
 import {
   CELL_CREATE_PATH,
   CELL_MARKER,
@@ -27,7 +28,7 @@ const TINY_SPEC = JSON.stringify({
   },
 });
 
-const { publicKey, mint } = makeSigner();
+const { publicKey, mint, mintScoped } = makeSigner();
 let store: Awaited<ReturnType<typeof startCredentialStore>>;
 let worker: SharedWorker;
 let cellsDir: string;
@@ -38,6 +39,7 @@ beforeAll(async () => {
   worker = makeSharedWorker({
     cellsDir,
     publicKey,
+    workerId: "worker-a",
     credentialsUrl: store.url,
     webBaseUrl: "http://localhost",
     createCells: true,
@@ -49,13 +51,14 @@ afterAll(async () => {
   await store.close();
 });
 
-const call = (token: string, path: string, body?: unknown) =>
+const call = (token: string, path: string, body?: unknown, credentials?: string) =>
   worker.handler(
     new Request(`http://localhost${path}`, {
       method: body === undefined ? "GET" : "POST",
       headers: {
         authorization: `Bearer ${token}`,
         "content-type": "application/json",
+        ...(credentials === undefined ? {} : { [EXECUTOR_CREDENTIALS_TOKEN_HEADER]: credentials }),
       },
       body: body === undefined ? undefined : JSON.stringify(body),
     }),
@@ -73,6 +76,114 @@ describe("shared worker", () => {
     const unsigned = await worker.handler(new Request("http://localhost/api/connections"));
     expect(unsigned.status).toBe(401);
     expect((await call("garbage", "/api/connections")).status).toBe(401);
+  });
+
+  it("rejects a token at endpoints outside its audience", async () => {
+    const data = mintScoped();
+    const lifecycle = mintScoped({ aud: "executor-lifecycle", op: "cell:create" });
+    const credentials = mintScoped({ aud: "executor-credentials", op: "credentials" });
+
+    expect((await call(data, CELL_CREATE_PATH, {})).status).toBe(401);
+    expect((await call(lifecycle, "/api/connections")).status).toBe(401);
+    expect((await call(credentials, "/api/connections")).status).toBe(401);
+    expect((await call(credentials, CELL_CREATE_PATH, {})).status).toBe(401);
+    expect((await call(credentials, CELL_RELEASE_PATH, {})).status).toBe(401);
+    expect((await call(lifecycle, CELL_CREATE_PATH, {})).status).toBe(200);
+    expect((await call(data, "/api/connections")).status).toBe(200);
+  });
+
+  it("rejects data and lifecycle tokens for a different worker", async () => {
+    const data = mintScoped({ worker: "worker-b" });
+    const lifecycle = mintScoped({
+      aud: "executor-lifecycle",
+      op: "cell:create",
+      worker: "worker-b",
+    });
+    expect((await call(data, "/api/connections")).status).toBe(401);
+    expect((await call(lifecycle, CELL_CREATE_PATH, {})).status).toBe(401);
+  });
+
+  it("rejects lifecycle tokens for a different operation", async () => {
+    const create = mintScoped({ aud: "executor-lifecycle", op: "cell:create" });
+    const release = mintScoped({ aud: "executor-lifecycle", op: "cell:release" });
+    expect((await call(create, CELL_RELEASE_PATH, {})).status).toBe(401);
+    expect((await call(release, CELL_CREATE_PATH, {})).status).toBe(401);
+  });
+
+  it("rejects replayed data and lifecycle tokens", async () => {
+    const data = mintScoped();
+    const create = mintScoped({ aud: "executor-lifecycle", op: "cell:create" });
+    const release = mintScoped({ aud: "executor-lifecycle", op: "cell:release" });
+    expect((await call(data, "/api/connections")).status).toBe(200);
+    expect((await call(data, "/api/connections")).status).toBe(401);
+    expect((await call(create, CELL_CREATE_PATH, {})).status).toBe(200);
+    expect((await call(create, CELL_CREATE_PATH, {})).status).toBe(401);
+    expect((await call(release, CELL_RELEASE_PATH, {})).status).toBe(200);
+    expect((await call(release, CELL_RELEASE_PATH, {})).status).toBe(401);
+  });
+
+  it("forwards only a separate, matching credential-plane token for a scoped request", async () => {
+    const tenant = "agent-split";
+    const subject = "user:alice";
+    const mintData = () => mintScoped({ tenant, subject });
+    const credentials = mintScoped({
+      tenant,
+      subject,
+      aud: "executor-credentials",
+      op: "credentials",
+    });
+    const wrongSubject = mintScoped({
+      tenant,
+      subject: "user:bob",
+      aud: "executor-credentials",
+      op: "credentials",
+    });
+    expect(
+      (
+        await call(mintData(), "/api/openapi/specs", {
+          spec: { kind: "blob", value: TINY_SPEC },
+          slug: "tiny",
+          baseUrl: "",
+        })
+      ).status,
+    ).toBe(200);
+    const connection = {
+      owner: "user",
+      name: "scoped",
+      integration: "tiny",
+      template: "bearer",
+      value: "scoped-value",
+    };
+
+    const before = store.callers.length;
+    expect((await call(mintData(), "/api/connections", connection)).ok).toBe(false);
+    expect((await call(mintData(), "/api/connections", connection, mintData())).status).toBe(401);
+    expect((await call(mintData(), "/api/connections", connection, wrongSubject)).status).toBe(401);
+    expect(store.callers).toHaveLength(before);
+    expect((await call(mintData(), "/api/connections", connection, credentials)).status).toBe(200);
+    expect(store.callers.slice(before)).toEqual([`Bearer ${credentials}`]);
+    expect((await call(mintData(), "/api/connections", connection, credentials)).status).toBe(401);
+  });
+
+  it("accepts legacy tokens during rollout and rejects them in strict mode", async () => {
+    const legacy = mint({ tenant: "agent-scoped", subject: "" });
+    expect((await call(legacy, "/api/connections")).status).toBe(200);
+    const strict = makeSharedWorker({
+      cellsDir,
+      publicKeys: new Map([["default", publicKey]]),
+      workerId: "worker-a",
+      allowLegacyTokens: false,
+      credentialsUrl: store.url,
+      webBaseUrl: "http://localhost",
+    });
+    const request = (token: string) =>
+      new Request("http://localhost/api/connections", {
+        headers: { authorization: `Bearer ${token}` },
+      });
+    const rejected = await strict.handler(request(legacy));
+    const accepted = await strict.handler(request(mintScoped())).finally(strict.dispose);
+    expect(rejected.status).toBe(401);
+    expect(accepted.status).toBe(200);
   });
 
   it("reports a forbidden credential write when creating a connection", async () => {
