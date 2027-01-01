@@ -61,6 +61,11 @@ const readPublicKeys = (serialized: string): ReadonlyMap<string, KeyObject> => {
   return new Map(Object.entries(keys).map(([kid, pem]) => [kid, createPublicKey(pem)]));
 };
 
+const allowLegacyTokens = process.env.EXECUTOR_ALLOW_LEGACY_TOKENS?.trim() !== "false";
+const workerId = allowLegacyTokens
+  ? process.env.EXECUTOR_WORKER_ID?.trim()
+  : required("EXECUTOR_WORKER_ID");
+
 const serializedKeys = process.env.EXECUTOR_PLATFORM_PUBLIC_KEYS?.trim();
 const publicKeyPem = process.env.EXECUTOR_PLATFORM_PUBLIC_KEY?.trim();
 const publicKey = publicKeyPem
@@ -77,8 +82,8 @@ const worker = makeSharedWorker({
   cellsDir: required("EXECUTOR_CELLS_DIR"),
   publicKey,
   publicKeys,
-  workerId: process.env.EXECUTOR_WORKER_ID?.trim(),
-  allowLegacyTokens: process.env.EXECUTOR_ALLOW_LEGACY_TOKENS?.trim() !== "false",
+  workerId,
+  allowLegacyTokens,
   credentialsUrl: required("EXECUTOR_CREDENTIALS_URL"),
   webBaseUrl: required("EXECUTOR_WEB_BASE_URL"),
   sessionIdleMs: positive("EXECUTOR_SESSION_IDLE_MS"),
