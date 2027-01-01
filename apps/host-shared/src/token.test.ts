@@ -50,6 +50,23 @@ describe("dispatch tokens", () => {
     expect(verifyDispatchToken(previous.mint({ tenant: "agent-a", subject: "" }), keys)?.v).toBe(1);
   });
 
+  it.each(["previous", "default"])("accepts legacy tokens across a keyring with %s", (firstId) => {
+    const previous = makeSigner();
+    const untrusted = makeSigner();
+    const keys = new Map([
+      [firstId, previous.publicKey],
+      ["next", publicKey],
+    ]);
+    const routing = { tenant: "agent-a", subject: "" };
+    const token = mint(routing);
+    expect(verifyDispatchToken(previous.mint(routing), keys)?.v).toBe(1);
+    expect(verifyDispatchToken(token, keys)?.v).toBe(1);
+    expect(verifyDispatchToken(token, keys, { legacyPublicKey: previous.publicKey })?.v).toBe(1);
+    expect(verifyDispatchToken(token, keys, { allowLegacy: false })).toBeNull();
+    expect(verifyDispatchToken(untrusted.mint(routing), keys)).toBeNull();
+    expect(verifyDispatchToken(token, new Map())).toBeNull();
+  });
+
   it("rejects empty scope identifiers", () => {
     for (const claim of ["kid", "worker", "jti", "tenant"] as const) {
       expect(verifyDispatchToken(mintScoped({ [claim]: "" }), publicKey)).toBeNull();

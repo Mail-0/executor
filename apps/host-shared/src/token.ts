@@ -90,27 +90,35 @@ export const verifyDispatchToken = (
   if (!claims || !claims.tenant) return null;
   if (!Number.isInteger(claims.epoch) || claims.epoch < 0) return null;
   if (!(claims.exp > now && claims.exp - now <= MAX_TOKEN_LIFETIME_MS)) return null;
-  if (claims.v === 1 && options?.allowLegacy === false) return null;
-  if (
-    claims.v === 2 &&
-    (!claims.kid ||
-      !claims.worker ||
-      !claims.jti ||
-      (options?.expectedAudience !== undefined && claims.aud !== options.expectedAudience) ||
-      (options?.expectedWorker !== undefined && claims.worker !== options.expectedWorker) ||
-      (options?.expectedOp !== undefined && claims.op !== options.expectedOp))
-  )
-    return null;
-  const key =
-    claims.v === 1 && options?.legacyPublicKey
-      ? options.legacyPublicKey
-      : publicKey instanceof KeyObject
-        ? publicKey
-        : publicKey?.get(claims.v === 2 ? claims.kid : "default");
-  if (!key || !verify(null, Buffer.from(payload), key, Buffer.from(signature, "base64url"))) {
+  const signedPayload = Buffer.from(payload);
+  const decodedSignature = Buffer.from(signature, "base64url");
+  const matches = (key: KeyObject | undefined): boolean =>
+    key !== undefined && verify(null, signedPayload, key, decodedSignature);
+  if (claims.v === 1) {
+    if (options?.allowLegacy === false) return null;
+    const legacyKey = options?.legacyPublicKey;
+    if (publicKey instanceof KeyObject) return matches(legacyKey ?? publicKey) ? claims : null;
+    const defaultKey = publicKey?.get("default");
+    if (matches(legacyKey) || (defaultKey !== legacyKey && matches(defaultKey))) return claims;
+    if (publicKey) {
+      for (const key of publicKey.values()) {
+        if (key !== legacyKey && key !== defaultKey && matches(key)) return claims;
+      }
+    }
     return null;
   }
-  if (claims.v === 2 && options?.replayCache?.consume(claims.jti, claims.exp, now) === false) {
+  if (
+    !claims.kid ||
+    !claims.worker ||
+    !claims.jti ||
+    (options?.expectedAudience !== undefined && claims.aud !== options.expectedAudience) ||
+    (options?.expectedWorker !== undefined && claims.worker !== options.expectedWorker) ||
+    (options?.expectedOp !== undefined && claims.op !== options.expectedOp)
+  )
+    return null;
+  const key = publicKey instanceof KeyObject ? publicKey : publicKey?.get(claims.kid);
+  if (!matches(key)) return null;
+  if (options?.replayCache?.consume(claims.jti, claims.exp, now) === false) {
     return null;
   }
   return claims;
