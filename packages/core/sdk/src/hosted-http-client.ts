@@ -238,7 +238,7 @@ const fetchPinnedWithBun = async (
   const headers = new Headers(
     init.headers ?? (input instanceof Request ? input.headers : undefined),
   );
-  headers.set("host", url.host);
+  if (!headers.has("host")) headers.set("host", url.host);
   const pinnedInit = {
     ...init,
     headers,

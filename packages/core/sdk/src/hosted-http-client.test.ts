@@ -305,6 +305,26 @@ describe("Bun hosted outbound IP pinning", () => {
     expect(transport).toHaveBeenCalledTimes(1);
   });
 
+  it("preserves a custom Host header without changing the pinned address or TLS hostname", async () => {
+    const transport = vi.fn(async (input: URL, init: PinnedRequestInit) => {
+      expect(input.href).toBe("https://93.184.216.34/data");
+      expect(new Headers(init.headers).get("host")).toBe("virtual.example");
+      expect(init.tls?.serverName).toBe("api.example");
+      return new Response("ok");
+    });
+    const hostedFetch = makeHostedFetch({
+      fetch: transport as typeof fetch,
+      resolveHostname: publicResolver,
+    });
+
+    const response = await hostedFetch("https://api.example/data", {
+      headers: { Host: "virtual.example" },
+    });
+
+    expect(response.ok).toBe(true);
+    expect(transport).toHaveBeenCalledTimes(1);
+  });
+
   it.each([
     ["http://127.0.0.1/private", ["api.example"]],
     ["https://private.example/private", ["api.example", "private.example"]],
