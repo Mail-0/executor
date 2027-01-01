@@ -1,4 +1,4 @@
-import { describe, expect, it } from "@effect/vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "@effect/vitest";
 import { Effect, Predicate, Result } from "effect";
 import { HttpClient, HttpClientRequest } from "effect/unstable/http";
 
@@ -266,4 +266,114 @@ describe("hosted outbound HTTP client", () => {
       expect(calls).toBe(1);
     }),
   );
+});
+
+type PinnedRequestInit = RequestInit & { tls?: { serverName: string } };
+
+describe("Bun hosted outbound IP pinning", () => {
+  beforeEach(() => vi.stubGlobal("Bun", {}));
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("uses the validated address without another hostname lookup and keeps the HTTP and TLS authority", async () => {
+    const resolveHostname = vi
+      .fn<HostedHostnameResolver>()
+      .mockResolvedValueOnce([{ address: "93.184.216.34" }])
+      .mockResolvedValue([{ address: "10.0.0.5" }]);
+    const transport = vi.fn(async (input: Request, init: PinnedRequestInit) => {
+      expect(input.url).toBe("https://93.184.216.34:8443/data");
+      expect(input.method).toBe("POST");
+      expect(await input.text()).toBe("payload");
+      expect(new Headers(init.headers).get("host")).toBe("api.example:8443");
+      expect(new Headers(init.headers).get("x-test")).toBe("preserved");
+      expect(init.tls?.serverName).toBe("api.example");
+      expect(init.redirect).toBe("manual");
+      expect(init.keepalive).toBe(false);
+      return new Response("ok");
+    });
+    const hostedFetch = makeHostedFetch({ fetch: transport as typeof fetch, resolveHostname });
+
+    const response = await hostedFetch(
+      new Request("https://api.example:8443/data", {
+        method: "POST",
+        body: "payload",
+        headers: { "x-test": "preserved" },
+      }),
+    );
+
+    expect(response.ok).toBe(true);
+    expect(resolveHostname.mock.calls).toEqual([["api.example"]]);
+    expect(transport).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ["http://127.0.0.1/private", ["api.example"]],
+    ["https://private.example/private", ["api.example", "private.example"]],
+  ])("blocks a redirect to %s before it reaches the transport", async (location, lookups) => {
+    const resolveHostname = vi.fn<HostedHostnameResolver>(async (hostname) => [
+      { address: hostname === "api.example" ? "93.184.216.34" : "10.0.0.5" },
+    ]);
+    const transport = vi.fn(async () => new Response(null, { status: 302, headers: { location } }));
+    const hostedFetch = makeHostedFetch({ fetch: transport as typeof fetch, resolveHostname });
+
+    await expect(hostedFetch("https://api.example/start")).rejects.toMatchObject({
+      _tag: "HostedOutboundRequestBlocked",
+    });
+    expect(resolveHostname.mock.calls.flat()).toEqual(lookups);
+    expect(transport).toHaveBeenCalledTimes(1);
+  });
+
+  it("re-resolves and pins each redirect hop, including relative redirects and IPv6 targets", async () => {
+    const resolveHostname = vi
+      .fn<HostedHostnameResolver>()
+      .mockResolvedValueOnce([{ address: "93.184.216.34" }])
+      .mockResolvedValueOnce([{ address: "93.184.216.35" }])
+      .mockResolvedValueOnce([{ address: "2001:db8::1" }]);
+    const transport = vi
+      .fn(async (_input: URL, _init: PinnedRequestInit) => new Response("ok"))
+      .mockResolvedValueOnce(new Response(null, { status: 302, headers: { location: "/moved" } }))
+      .mockResolvedValueOnce(
+        new Response(null, { status: 302, headers: { location: "https://cdn.example/asset" } }),
+      );
+    const hostedFetch = makeHostedFetch({ fetch: transport as typeof fetch, resolveHostname });
+
+    const response = await hostedFetch("https://api.example/start");
+
+    expect(response.ok).toBe(true);
+    expect(resolveHostname.mock.calls).toEqual([["api.example"], ["api.example"], ["cdn.example"]]);
+    expect(
+      transport.mock.calls.map(([input, init]) => [
+        input.href,
+        new Headers(init.headers).get("host"),
+        init.tls?.serverName,
+      ]),
+    ).toEqual([
+      ["https://93.184.216.34/start", "api.example", "api.example"],
+      ["https://93.184.216.35/moved", "api.example", "api.example"],
+      ["https://[2001:db8::1]/asset", "cdn.example", "cdn.example"],
+    ]);
+  });
+
+  it.each([
+    { addresses: [], reason: "Hostname did not resolve to an address" },
+    {
+      addresses: [{ address: "not-an-ip.example" }],
+      reason: "Hostname did not resolve to a valid IP address",
+    },
+    {
+      addresses: [{ address: "93.184.216.34" }, { address: "0:0:0:0:0:ffff:0a00:0005" }],
+      reason: "Resolved address is local or private",
+    },
+  ])("blocks requests when DNS validation fails: $reason", async ({ addresses, reason }) => {
+    const transport = vi.fn(async () => new Response("unexpected"));
+    const hostedFetch = makeHostedFetch({
+      fetch: transport as typeof fetch,
+      resolveHostname: async () => addresses,
+    });
+
+    await expect(hostedFetch("https://api.example/start")).rejects.toMatchObject({
+      _tag: "HostedOutboundRequestBlocked",
+      reason,
+    });
+    expect(transport).not.toHaveBeenCalled();
+  });
 });

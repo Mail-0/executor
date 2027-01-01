@@ -1,3 +1,4 @@
+import { isIP } from "node:net";
 import { Effect, Layer, Schema } from "effect";
 import { FetchHttpClient, HttpClient } from "effect/unstable/http";
 
@@ -120,9 +121,11 @@ const isLocalOrPrivateHostname = (hostname: string): boolean => {
   return isBlockedIpv6(normalized);
 };
 
-const isAddressLiteral = (hostname: string): boolean => {
-  const normalized = hostname.toLowerCase().replace(/^\[|\]$/g, "");
-  return parseIpv4(normalized) !== null || /^[0-9a-f:.]+$/i.test(normalized);
+const formatAddress = (address: string): string | undefined => {
+  const family = isIP(address);
+  if (family === 4) return address;
+  if (family === 6 && !address.includes("%")) return new URL(`http://[${address}]`).hostname;
+  return undefined;
 };
 
 const resolveHostnameWithNodeDns: HostedHostnameResolver = async (hostname) => {
@@ -134,10 +137,10 @@ const resolveHostnameWithNodeDns: HostedHostnameResolver = async (hostname) => {
   }));
 };
 
-export const validateHostedOutboundUrl = (
+const resolveHostedOutboundTarget = (
   value: string,
-  options: HostedHttpClientOptions = {},
-): Effect.Effect<void, HostedOutboundRequestBlocked> =>
+  options: HostedHttpClientOptions,
+): Effect.Effect<{ url: URL; address?: string }, HostedOutboundRequestBlocked> =>
   Effect.gen(function* () {
     const url = yield* Effect.try({
       try: () => new URL(value),
@@ -170,7 +173,7 @@ export const validateHostedOutboundUrl = (
     }
 
     const normalizedHostname = url.hostname.toLowerCase().replace(/^\[|\]$/g, "");
-    if (!options.allowLocalNetwork && options.resolveHostname && !isAddressLiteral(url.hostname)) {
+    if (!options.allowLocalNetwork && options.resolveHostname && !isIP(normalizedHostname)) {
       const addresses = yield* Effect.tryPromise({
         try: () => options.resolveHostname!(normalizedHostname),
         catch: () =>
@@ -187,16 +190,33 @@ export const validateHostedOutboundUrl = (
         });
       }
 
+      let selectedAddress: string | undefined;
       for (const { address } of addresses) {
-        if (isLocalOrPrivateHostname(address)) {
+        const literal = formatAddress(address);
+        if (!literal) {
+          return yield* new HostedOutboundRequestBlocked({
+            url: value,
+            reason: "Hostname did not resolve to a valid IP address",
+          });
+        }
+        if (isLocalOrPrivateHostname(literal)) {
           return yield* new HostedOutboundRequestBlocked({
             url: value,
             reason: "Resolved address is local or private",
           });
         }
+        selectedAddress ??= literal;
       }
+      return { url, address: selectedAddress };
     }
+    return { url };
   });
+
+export const validateHostedOutboundUrl = (
+  value: string,
+  options: HostedHttpClientOptions = {},
+): Effect.Effect<void, HostedOutboundRequestBlocked> =>
+  resolveHostedOutboundTarget(value, options).pipe(Effect.asVoid);
 
 const CREDENTIAL_HEADERS = ["authorization", "proxy-authorization", "cookie"] as const;
 
@@ -206,11 +226,37 @@ const stripCredentialHeaders = (init: RequestInit | undefined): RequestInit => {
   return { ...init, headers };
 };
 
+const fetchPinnedWithBun = async (
+  underlying: typeof globalThis.fetch,
+  input: Parameters<typeof globalThis.fetch>[0] | URL,
+  init: RequestInit,
+  url: URL,
+  address: string,
+): Promise<Response> => {
+  const pinnedUrl = new URL(url);
+  pinnedUrl.hostname = address;
+  const headers = new Headers(
+    init.headers ?? (input instanceof Request ? input.headers : undefined),
+  );
+  headers.set("host", url.host);
+  const pinnedInit = {
+    ...init,
+    headers,
+    keepalive: false,
+    ...(url.protocol === "https:" ? { tls: { serverName: url.hostname } } : {}),
+  };
+  const pinnedInput = input instanceof Request ? new Request(pinnedUrl, input) : pinnedUrl;
+  const response = await underlying(pinnedInput, pinnedInit);
+  if (response.url) Object.defineProperty(response, "url", { value: url.href, configurable: true });
+  return response;
+};
+
 const guardFetch = (
   underlying: typeof globalThis.fetch,
   options: HostedHttpClientOptions,
 ): typeof globalThis.fetch =>
   (async (input, init) => {
+    const pinResolvedAddress = "Bun" in globalThis;
     const guardOptions = {
       ...options,
       resolveHostname: options.resolveHostname ?? resolveHostnameWithNodeDns,
@@ -218,24 +264,25 @@ const guardFetch = (
     const maxRedirects = options.maxRedirects ?? 10;
     let current: Parameters<typeof globalThis.fetch>[0] | URL = input;
     let currentInit = init;
-    for (let redirects = 0; redirects <= maxRedirects; redirects++) {
+    for (let redirects = 0; ; redirects++) {
       const url = current instanceof Request ? current.url : String(current);
-      await Effect.runPromise(validateHostedOutboundUrl(url, guardOptions));
-      const response = await underlying(current, {
-        ...currentInit,
-        redirect: "manual",
-      });
+      const target = await Effect.runPromise(resolveHostedOutboundTarget(url, guardOptions));
+      const requestInit: RequestInit = { ...currentInit, redirect: "manual" };
+      const response =
+        pinResolvedAddress && target.address
+          ? await fetchPinnedWithBun(underlying, current, requestInit, target.url, target.address)
+          : await underlying(current, requestInit);
       if (
         response.status >= 300 &&
         response.status < 400 &&
         response.headers.has("location") &&
         redirects < maxRedirects
       ) {
-        const next = new URL(response.headers.get("location")!, url);
+        const next = new URL(response.headers.get("location")!, target.url);
         // Cross-origin redirects are followed (the loop re-validates every
         // hop), but credentials minted for the original origin must not leak
         // to the redirect target — same as fetch/curl behavior.
-        if (next.origin !== new URL(url).origin) {
+        if (next.origin !== target.url.origin) {
           currentInit = stripCredentialHeaders(currentInit);
         }
         current = next.toString();
@@ -243,7 +290,6 @@ const guardFetch = (
       }
       return response;
     }
-    return await underlying(current, { ...currentInit, redirect: "manual" });
   }) as typeof globalThis.fetch;
 
 export const makeHostedFetch = (options: HostedHttpClientOptions = {}): typeof globalThis.fetch =>
