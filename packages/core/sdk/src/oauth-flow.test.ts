@@ -1,5 +1,5 @@
 import { describe, expect, it } from "@effect/vitest";
-import { Effect, Predicate } from "effect";
+import { Effect, Predicate, Result } from "effect";
 
 import {
   AuthTemplateSlug,
@@ -64,6 +64,36 @@ const oauthPlugin = definePlugin(() => ({
 }))();
 
 const plugins = [memoryCredentialsPlugin(), oauthPlugin] as const;
+
+const prepareOAuthCompletion = Effect.gen(function* () {
+  const server = yield* serveOAuthTestServer({ scopes: ["read"] });
+  const { executor } = yield* makeTestWorkspaceHarness({ plugins });
+  yield* executor.acme.seed(["read"]);
+  yield* executor.oauth.createClient({
+    owner: "org",
+    slug: CLIENT,
+    authorizationUrl: server.authorizationEndpoint,
+    tokenUrl: server.tokenEndpoint,
+    grant: "authorization_code",
+    clientId: "test-client",
+    clientSecret: "test-secret",
+  });
+  const started = yield* executor.oauth.start({
+    owner: "org",
+    client: CLIENT,
+    clientOwner: "org",
+    name: ConnectionName.make("main"),
+    integration: INTEG,
+    template: TEMPLATE,
+  });
+  if (started.status !== "redirect") {
+    return yield* Effect.die("expected a redirect-status OAuth start");
+  }
+  const callback = yield* server.completeAuthorizationCodeFlow({
+    authorizationUrl: started.authorizationUrl,
+  });
+  return { executor, server, state: started.state, code: callback.code };
+});
 
 interface TokenEndpointCall {
   readonly host: string;
@@ -652,6 +682,46 @@ describe("oauth.start / oauth.complete", () => {
           }),
         );
         expect(Predicate.isTagged("OAuthSessionNotFoundError")(result)).toBe(true);
+      }),
+    ),
+  );
+
+  it.effect("allows only one concurrent completion to redeem the same OAuth state", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { executor, server, state, code } = yield* prepareOAuthCompletion;
+        const complete = Effect.result(executor.oauth.complete({ state, code }));
+        const results = yield* Effect.all([complete, complete], { concurrency: 2 });
+
+        expect(results.filter(Result.isSuccess)).toHaveLength(1);
+        expect(
+          results
+            .filter(Result.isFailure)
+            .map(({ failure }) => Predicate.isTagged("OAuthSessionNotFoundError")(failure)),
+        ).toEqual([true]);
+        expect(
+          (yield* server.requests).filter((request) => request.path === "/token"),
+        ).toHaveLength(1);
+      }),
+    ),
+  );
+
+  it.effect("does not allow reuse of OAuth state after a failed exchange", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { executor, server, state, code } = yield* prepareOAuthCompletion;
+        const error = yield* Effect.flip(executor.oauth.complete({ state, code: "invalid-code" }));
+        expect(error).toMatchObject({
+          _tag: "OAuthCompleteError",
+          message: expect.stringContaining("OAuth code exchange failed"),
+          restartRequired: true,
+        });
+
+        const retry = yield* Effect.flip(executor.oauth.complete({ state, code }));
+        expect(Predicate.isTagged("OAuthSessionNotFoundError")(retry)).toBe(true);
+        expect(
+          (yield* server.requests).filter((request) => request.path === "/token"),
+        ).toHaveLength(1);
       }),
     ),
   );
