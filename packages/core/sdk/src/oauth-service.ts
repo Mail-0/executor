@@ -186,6 +186,7 @@ type LooseDb = {
   ) => Promise<readonly Record<string, unknown>[]>;
 };
 const looseDb = (db: unknown): LooseDb => db as LooseDb;
+const CONSUMED_OAUTH_STATE_PREFIX = "consumed:";
 
 /** Where an OAuth-minted access token is stored in the default provider. The
  *  refresh token lives at the same id with a `:refresh` suffix. */
@@ -1280,11 +1281,26 @@ export const makeOAuthService = (deps: OAuthServiceDeps): OAuthService => {
     input: OAuthCompleteInput,
   ): Effect.Effect<Connection, OAuthCompleteError | OAuthSessionNotFoundError | StorageFailure> =>
     Effect.gen(function* () {
-      const sessionRow = yield* deps.fuma.use("oauth_session.findFirst", (db) =>
-        looseDb(db).findFirst("oauth_session", {
-          where: (b: any) => b("state", "=", String(input.state)),
-        }),
-      );
+      if (input.state.startsWith(CONSUMED_OAUTH_STATE_PREFIX)) {
+        return yield* new OAuthSessionNotFoundError({ state: input.state });
+      }
+
+      const consumedState = `${CONSUMED_OAUTH_STATE_PREFIX}${createOAuthState()}`;
+      const sessionRow = yield* deps.fuma.use("oauth_session.consume", async (db) => {
+        await db.updateMany("oauth_session", {
+          where: (b) => b("state", "=", String(input.state)),
+          set: { state: consumedState },
+        });
+        const session = await db.findFirst("oauth_session", {
+          where: (b) => b("state", "=", consumedState),
+        });
+        if (session) {
+          await db.deleteMany("oauth_session", {
+            where: (b) => b("state", "=", consumedState),
+          });
+        }
+        return session;
+      });
       if (!sessionRow) {
         return yield* new OAuthSessionNotFoundError({ state: input.state });
       }
@@ -1319,9 +1335,7 @@ export const makeOAuthService = (deps: OAuthServiceDeps): OAuthService => {
         "executor.oauth.client": String(session.clientSlug),
       });
 
-      // Expired sessions are not redeemable — drop + treat as not found.
       if (Number.isFinite(session.expiresAt) && session.expiresAt <= Date.now()) {
-        yield* deleteSession(input.state);
         return yield* new OAuthSessionNotFoundError({ state: input.state });
       }
 
@@ -1371,7 +1385,7 @@ export const makeOAuthService = (deps: OAuthServiceDeps): OAuthService => {
             new OAuthCompleteError({
               // oxlint-disable-next-line executor/no-unknown-error-message -- boundary: OAuth2Error carries a typed `message` field
               message: `OAuth code exchange failed: ${cause.message}`,
-              restartRequired: cause.error === "invalid_grant",
+              restartRequired: true,
             }),
         ),
       );
@@ -1399,7 +1413,7 @@ export const makeOAuthService = (deps: OAuthServiceDeps): OAuthService => {
             new OAuthCompleteError({
               // oxlint-disable-next-line executor/no-unknown-error-message -- boundary: StorageFailure carries a typed `message` field
               message: `Failed to mint OAuth connection: ${cause.message}`,
-              restartRequired: false,
+              restartRequired: true,
             }),
         ),
       );
@@ -1415,7 +1429,6 @@ export const makeOAuthService = (deps: OAuthServiceDeps): OAuthService => {
         "executor.oauth.token_host_rebound": tokenUrl !== client.tokenUrl,
       });
 
-      yield* deleteSession(input.state);
       return connection;
     }).pipe(
       Effect.withSpan("executor.oauth.complete", {
