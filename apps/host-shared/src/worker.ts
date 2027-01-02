@@ -30,19 +30,12 @@ import {
 // cell has already served.
 // ---------------------------------------------------------------------------
 
-interface DispatchTokenAccepted {
-  readonly version: "v1" | "v2";
-  readonly op: DispatchOperation;
-  readonly counts: Readonly<Record<"v1" | "v2", number>>;
-}
-
 export interface SharedWorkerOptions {
   readonly cellsDir: string;
   readonly publicKey?: KeyObject;
   readonly publicKeys?: ReadonlyMap<string, KeyObject>;
   readonly workerId?: string;
   readonly allowLegacyTokens?: boolean;
-  readonly onDispatchTokenAccepted?: (event: DispatchTokenAccepted) => void;
   readonly credentialsUrl: string;
   readonly webBaseUrl: string;
   /** SQLite namespace of the cell schema. */
@@ -90,7 +83,6 @@ export interface SharedWorker {
   /** Close one tenant's cell once its in-flight requests finish. */
   readonly release: (tenant: string) => Promise<void>;
   readonly openCells: () => number;
-  readonly tokenVersionCounts: () => DispatchTokenAccepted["counts"];
   /** Live `/mcp` sessions across the open cells. */
   readonly openSessions: () => Promise<number>;
   readonly dispose: () => Promise<void>;
@@ -133,10 +125,16 @@ export const CELL_MARKER = ".executor-cell";
 
 const text = (status: number, body: string) => new Response(body, { status });
 
-const logDispatchTokenAccepted = (event: DispatchTokenAccepted) => {
-  const line = JSON.stringify({ event: "shared_worker_dispatch_token_accepted", ...event });
-  if (event.version === "v1") console.warn(line);
-  else console.info(line);
+const warnLegacyDispatch = (claims: DispatchClaims, op: DispatchOperation) => {
+  if (claims.v !== 1) return;
+  console.warn(
+    JSON.stringify({
+      event: "shared_worker_dispatch_token_accepted",
+      version: "v1",
+      op,
+      tenant: claims.tenant,
+    }),
+  );
 };
 
 export const makeSharedWorker = (options: SharedWorkerOptions): SharedWorker => {
@@ -149,9 +147,6 @@ export const makeSharedWorker = (options: SharedWorkerOptions): SharedWorker => 
   const closing = new Map<string, Promise<void>>();
   const releasing = new Map<string, Promise<boolean>>();
   const replayCache = new DispatchReplayCache();
-  const counts = { v1: 0, v2: 0 };
-  const tokenVersionCounts = () => ({ ...counts });
-  const onDispatchTokenAccepted = options.onDispatchTokenAccepted ?? logDispatchTokenAccepted;
   const publicKey = options.publicKeys ?? options.publicKey;
   const verification = {
     expectedWorker: options.workerId ?? "",
@@ -339,15 +334,18 @@ export const makeSharedWorker = (options: SharedWorkerOptions): SharedWorker => 
     });
     if (!claims) return text(401, "unauthorized");
     if (!TENANT_ID.test(claims.tenant)) return text(400, "invalid tenant");
-    const version = claims.v === 1 ? "v1" : "v2";
-    counts[version] += 1;
-    onDispatchTokenAccepted({ version, op, counts: tokenVersionCounts() });
     if (op === "cell:release") {
-      return request.method === "POST" ? releaseCell(claims) : text(405, "method not allowed");
+      if (request.method !== "POST") return text(405, "method not allowed");
+      const response = await releaseCell(claims);
+      if (response.ok) warnLegacyDispatch(claims, op);
+      return response;
     }
     if (releasing.has(claims.tenant)) return text(503, "cell is being released");
     if (op === "cell:create") {
-      return request.method === "POST" ? createCell(claims) : text(405, "method not allowed");
+      if (request.method !== "POST") return text(405, "method not allowed");
+      const response = await createCell(claims);
+      if (response.ok) warnLegacyDispatch(claims, op);
+      return response;
     }
     const credentialBearer = credentialsToken(request);
     if (credentialBearer) {
@@ -394,6 +392,7 @@ export const makeSharedWorker = (options: SharedWorkerOptions): SharedWorker => 
       abandon(claims.tenant);
       return text(503, "cell storage refused a write");
     }
+    warnLegacyDispatch(claims, op);
     const cell = open(claims.tenant);
     cell.inFlight += 1;
     cell.lastUsed = Date.now();
@@ -459,7 +458,6 @@ export const makeSharedWorker = (options: SharedWorkerOptions): SharedWorker => 
       if (cell) await close(tenant, cell);
     },
     openCells: () => cells.size,
-    tokenVersionCounts,
     openSessions: async () => {
       const counts = await Promise.all(
         [...cells.values()].map((cell) =>
