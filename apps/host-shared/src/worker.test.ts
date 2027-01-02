@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { afterAll, beforeAll, describe, expect, it } from "@effect/vitest";
+import { afterAll, beforeAll, describe, expect, it, onTestFinished, vi } from "@effect/vitest";
 
 import { makeSigner, startCredentialStore } from "./test-support";
 import { EXECUTOR_CREDENTIALS_TOKEN_HEADER } from "./token";
@@ -12,6 +12,7 @@ import {
   CELL_RELEASE_PATH,
   makeSharedWorker,
   type SharedWorker,
+  type SharedWorkerOptions,
 } from "./worker";
 
 const TINY_SPEC = JSON.stringify({
@@ -72,6 +73,58 @@ const connectionNames = async (token: string): Promise<string[]> => {
 };
 
 describe("shared worker", () => {
+  it.each(["callback", "default logger"])(
+    "reports accepted dispatch versions via %s",
+    async (sink) => {
+      const accepted = vi.fn<NonNullable<SharedWorkerOptions["onDispatchTokenAccepted"]>>();
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      const info = vi.spyOn(console, "info").mockImplementation(() => {});
+      const target = makeSharedWorker({
+        cellsDir,
+        publicKey,
+        workerId: "worker-a",
+        credentialsUrl: store.url,
+        webBaseUrl: "http://localhost",
+        createCells: true,
+        onDispatchTokenAccepted: sink === "callback" ? accepted : undefined,
+      });
+      const tenant = sink === "callback" ? "telemetry-callback" : "telemetry-default";
+      const post = (token: string) =>
+        target.handler(
+          new Request(`http://localhost${CELL_CREATE_PATH}`, {
+            method: "POST",
+            headers: { authorization: `Bearer ${token}` },
+          }),
+        );
+
+      onTestFinished(async () => {
+        warn.mockRestore();
+        info.mockRestore();
+        await target.dispose();
+      });
+
+      expect(target.tokenVersionCounts()).toEqual({ v1: 0, v2: 0 });
+      const scoped = mintScoped({ tenant, aud: "executor-lifecycle", op: "cell:create" });
+      expect((await post("invalid")).status).toBe(401);
+      expect((await post(mint({ tenant: "../invalid", subject: "" }))).status).toBe(400);
+      expect((await post(mint({ tenant, subject: "" }))).status).toBe(200);
+      expect((await post(scoped)).status).toBe(200);
+      expect((await post(scoped)).status).toBe(401);
+      expect(target.tokenVersionCounts()).toEqual({ v1: 1, v2: 1 });
+
+      const legacy = { version: "v1", op: "cell:create", counts: { v1: 1, v2: 0 } };
+      const current = { version: "v2", op: "cell:create", counts: { v1: 1, v2: 1 } };
+      const event = "shared_worker_dispatch_token_accepted";
+      expect(accepted.mock.calls).toEqual(sink === "callback" ? [[legacy], [current]] : []);
+      expect(warn.mock.calls).toEqual(
+        sink === "default logger" ? [[JSON.stringify({ event, ...legacy })]] : [],
+      );
+      expect(info.mock.calls).toEqual(
+        sink === "default logger" ? [[JSON.stringify({ event, ...current })]] : [],
+      );
+    },
+  );
+
   it("refuses requests without a valid platform token", async () => {
     const unsigned = await worker.handler(new Request("http://localhost/api/connections"));
     expect(unsigned.status).toBe(401);
