@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { afterAll, beforeAll, describe, expect, it } from "@effect/vitest";
+import { afterAll, beforeAll, describe, expect, it, onTestFinished, vi } from "@effect/vitest";
 
 import { makeSigner, startCredentialStore } from "./test-support";
 import { EXECUTOR_CREDENTIALS_TOKEN_HEADER } from "./token";
@@ -72,6 +72,43 @@ const connectionNames = async (token: string): Promise<string[]> => {
 };
 
 describe("shared worker", () => {
+  it("warns only for accepted legacy dispatch tokens", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const info = vi.spyOn(console, "info").mockImplementation(() => {});
+    onTestFinished(() => {
+      warn.mockRestore();
+      info.mockRestore();
+    });
+    const tenant = "agent-telemetry";
+    const path = "/api/connections";
+    const scoped = mintScoped({ tenant, epoch: 3 });
+    const legacy = mint({ tenant, subject: "", epoch: 3 });
+    const stale = mint({ tenant, subject: "", epoch: 2 });
+    const invalidTenant = mint({ tenant: "../invalid", subject: "" });
+
+    expect((await call(scoped, path)).status).toBe(200);
+    expect((await call(scoped, path)).status).toBe(401);
+    expect((await call("invalid", path)).status).toBe(401);
+    expect((await call(legacy, path, undefined, "invalid")).status).toBe(401);
+    expect((await call(invalidTenant, path)).status).toBe(400);
+    expect((await call(stale, path)).status).toBe(409);
+    expect((await call(stale, CELL_RELEASE_PATH, {})).status).toBe(409);
+    expect(warn).not.toHaveBeenCalled();
+
+    expect((await call(legacy, path)).status).toBe(200);
+    expect(warn.mock.calls).toEqual([
+      [
+        JSON.stringify({
+          event: "shared_worker_dispatch_token_accepted",
+          version: "v1",
+          op: "data",
+          tenant,
+        }),
+      ],
+    ]);
+    expect(info).not.toHaveBeenCalled();
+  });
+
   it("refuses requests without a valid platform token", async () => {
     const unsigned = await worker.handler(new Request("http://localhost/api/connections"));
     expect(unsigned.status).toBe(401);

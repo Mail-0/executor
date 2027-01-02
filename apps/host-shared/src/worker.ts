@@ -125,6 +125,18 @@ export const CELL_MARKER = ".executor-cell";
 
 const text = (status: number, body: string) => new Response(body, { status });
 
+const warnLegacyDispatch = (claims: DispatchClaims, op: DispatchOperation) => {
+  if (claims.v !== 1) return;
+  console.warn(
+    JSON.stringify({
+      event: "shared_worker_dispatch_token_accepted",
+      version: "v1",
+      op,
+      tenant: claims.tenant,
+    }),
+  );
+};
+
 export const makeSharedWorker = (options: SharedWorkerOptions): SharedWorker => {
   const namespace = options.namespace ?? "executor_local";
   const idleMs = options.idleMs ?? 10 * 60_000;
@@ -323,11 +335,17 @@ export const makeSharedWorker = (options: SharedWorkerOptions): SharedWorker => 
     if (!claims) return text(401, "unauthorized");
     if (!TENANT_ID.test(claims.tenant)) return text(400, "invalid tenant");
     if (op === "cell:release") {
-      return request.method === "POST" ? releaseCell(claims) : text(405, "method not allowed");
+      if (request.method !== "POST") return text(405, "method not allowed");
+      const response = await releaseCell(claims);
+      if (response.ok) warnLegacyDispatch(claims, op);
+      return response;
     }
     if (releasing.has(claims.tenant)) return text(503, "cell is being released");
     if (op === "cell:create") {
-      return request.method === "POST" ? createCell(claims) : text(405, "method not allowed");
+      if (request.method !== "POST") return text(405, "method not allowed");
+      const response = await createCell(claims);
+      if (response.ok) warnLegacyDispatch(claims, op);
+      return response;
     }
     const credentialBearer = credentialsToken(request);
     if (credentialBearer) {
@@ -374,6 +392,7 @@ export const makeSharedWorker = (options: SharedWorkerOptions): SharedWorker => 
       abandon(claims.tenant);
       return text(503, "cell storage refused a write");
     }
+    warnLegacyDispatch(claims, op);
     const cell = open(claims.tenant);
     cell.inFlight += 1;
     cell.lastUsed = Date.now();
